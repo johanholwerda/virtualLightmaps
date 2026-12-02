@@ -6,18 +6,22 @@ import LogGL from "webGPU-framework/renderer/core/LogGL";
 const LEAF_SIZE = 2;
 //the bins of the SAH split per axis. 32 instead of 12 made updateVirtualLightmap 1.03x faster in Sponza (Chrome, D3D12)
 const BIN_COUNT = 32;
+//splitTriangles: the parts more than the triangles, as a part of the triangle count. 0.3 made updateVirtualLightmap 1.03x
+//and groundTruth 1.10x faster in Sponza (Chrome, D3D12), 1.0 was no faster
+const SPLIT_BUDGET = 0.3;
 //the entries of the traversal stack of traceMesh in rayTraceScene.wgsl. Less than the worst case of the BVH (stackNeed,
 //48 in Sponza), but the rays use far less: in Sponza the deepest of 4M rays (bounces, sun rays) used 21, 130 per million
 //went over 16. A child that doesn't fit is not pushed, that ray can miss a surface. A stack of 48 made
 //updateVirtualLightmap 1.13x slower, and a BVH that keeps the worst case within 32 (less wide where it is deep) 1.04x
 //slower (Chrome, D3D12)
 export const MESH_STACK_SIZE = 32;
-//vec4s per triangle in the hit section of meshBuffer and in its shade section, see getMeshTriangle in rayTraceScene.wgsl
+//vec4s per part in the hit section of meshBuffer and per triangle in its shade section, see getMeshPartOffset and
+//getMeshShadeOffset in rayTraceScene.wgsl
 const TRIANGLE_VEC4S = 3;
-const SHADE_VEC4S = 2;
+const SHADE_VEC4S = 3;
 //vec4s per node in meshBuffer: the min x, max x, min y, max y, min z and max z of its 4 children, then the 4 children
 const NODE_VEC4S = 7;
-//MESH_LEAF of rayTraceScene.wgsl: a child that is a leaf, MESH_LEAF | first triangle << 3 | triangle count - 1
+//MESH_LEAF of rayTraceScene.wgsl: a child that is a leaf, MESH_LEAF | first part << 3 | part count - 1
 const MESH_LEAF = 0x80000000;
 //MESH_EMPTY of rayTraceScene.wgsl: a child slot of a node that is not used
 const MESH_EMPTY = 0xFFFFFFFF;
@@ -37,17 +41,23 @@ A triangle mesh with lightmap UVs, for the ray tracer of rayTraceScene.wgsl and 
  so the shader only needs the barycentrics: chart coordinate = uv * scale - the corner of the chart
 -every triangle has an albedo, so a mesh of many materials can be one model, and a chance that a ray passes through it
  (see getMeshTriangleAlbedo)
-meshBuffer, in vec4s: a header (node offset, triangle offset, chart offset, triangle count), the BVH nodes, the
-triangles in BVH order in 2 sections (see getMeshTriangle) and the chart sizes.
+meshBuffer, in vec4s: a header (node offset, hit section offset, chart offset, shade section offset), the BVH nodes, the
+hit section, the shade section and the chart sizes.
+-the BVH holds parts of triangles: a large triangle that fills its box badly is cut into parts with smaller boxes (see
+ splitTriangles). A part is the whole triangle in a box that holds only a piece of it, the ray tracer finds the same hit
+ in any of its parts
 -the BVH is 4 wide: the binary SAH build (buildBVH) collapsed, a node takes the 4 largest nodes below it (see
  collapseBVH). A node holds the boxes of its children (each axis of the 4 in a vec4, so the shader tests them as
  vectors) and the children: a node index, or a leaf as its triangle range, so a leaf is never loaded as a node. Against
  the binary BVH with a node per leaf it made updateVirtualLightmap 1.7x faster in Sponza (Chrome, D3D12)
--the hit section holds what the hit test reads (v0, v1, v2), the shade section the rest. So the triangles of a leaf are
- close together in memory
+-the hit section holds what the hit test reads (v0, v1, v2) per part in BVH order, so the parts of a leaf are close
+ together in memory. The shade section holds the rest per triangle in the order of the source mesh, the triangle index of
+ the shaders: the raster draws every triangle once, and the gBuffer keeps its index
  */
 export default class LightmapMesh {
   public readonly triangleCount: number;
+  //the parts of the triangles the BVH holds, see splitTriangles
+  public readonly partCount: number;
   public readonly chartCount: number;
   //half the size of the mesh in the -1 to 1 cube, the largest is 1
   public readonly halfExtents = new Vector3();
@@ -80,7 +90,8 @@ export default class LightmapMesh {
   private nodeMax: number[] = [];
   private nodeLeftFirst: number[] = [];
   private nodeCount: number[] = [];
-  private order: Uint32Array;
+  //the triangle of every part, in BVH order
+  private parts: Uint32Array;
 
   //colors: per triangle, see packColor. White when null
   constructor(positions: Float32Array, normals: Float32Array, uvs: Float32Array, indices: Uint32Array, colors: Uint32Array | null = null) {
@@ -97,13 +108,16 @@ export default class LightmapMesh {
     this.chartSizes = new Float32Array(this.chartCount * 2);
     this.layoutCharts();
 
-    this.order = new Uint32Array(this.triangleCount).map((_, i) => i);
-    this.buildBVH();
+    const parts = this.splitTriangles();
+    this.partCount = parts.triangles.length;
+    this.parts = new Uint32Array(this.partCount).map((_, i) => i);
+    this.buildBVH(parts.min, parts.max);
+    this.parts = this.parts.map(i => parts.triangles[i]);
     this.data = this.pack();
 
     if(colors && colors.length != this.triangleCount) throw new Error('LightmapMesh: a color per triangle is needed');
     //the worst case is not what the rays need, see MESH_STACK_SIZE
-    if(LogGL.ENABLED) LogGL.log('LightmapMesh: triangles', this.triangleCount, 'charts', this.chartCount, 'BVH nodes', this.nodeCount4, 'stack worst case', this.stackNeed, 'of', MESH_STACK_SIZE);
+    if(LogGL.ENABLED) LogGL.log('LightmapMesh: triangles', this.triangleCount, 'parts', this.partCount, 'charts', this.chartCount, 'BVH nodes', this.nodeCount4, 'stack worst case', this.stackNeed, 'of', MESH_STACK_SIZE);
   }
 
   //the albedo (rgb in 0 to 1) and the chance a ray passes through the triangle (transmission, 0 for an opaque one) as a
@@ -247,20 +261,185 @@ export default class LightmapMesh {
     }
   }
 
-  //binned SAH, the leaves hold at most LEAF_SIZE triangles. Reorders this.order
-  private buildBVH() {
-    const count = this.triangleCount;
+  //the triangles as parts with a box each, a large triangle that fills its box badly cut into several (Karras and Aila
+  //2013, pre-splitting): the part with the most box area that the triangle doesn't need is split at the coarsest plane of
+  //a global grid in its box, on its longest axis, until there are SPLIT_BUDGET more parts than triangles. Planes of a
+  //global grid, so the parts of neighbouring triangles line up with each other and with the splits of the BVH. A
+  //triangle that lets light through is never split: a ray that passed 2 parts of it would be tinted twice
+  private splitTriangles(): {triangles: number[], min: Float32Array, max: Float32Array} {
     const p = this.positions, idx = this.indices;
-    const boxMin = new Float32Array(count * 3), boxMax = new Float32Array(count * 3), centroid = new Float32Array(count * 3);
+    const count = this.triangleCount;
+    const triangles: number[] = [];
+    const boxes: number[] = [];
+    //the box area the part could do without, the heap is sorted on it
+    const heap: number[] = [], waste: number[] = [];
+    const vertex = (t: number, k: number) => [p[idx[t * 3 + k] * 3], p[idx[t * 3 + k] * 3 + 1], p[idx[t * 3 + k] * 3 + 2]];
+    //the area the boxes of tiny parts of the triangle would have: its area projected on the 3 axes
+    const ideal = new Float64Array(count);
+    const area = new Float64Array(count);
+    const boxArea = (b: number[]) => {
+      const x = b[3] - b[0], y = b[4] - b[1], z = b[5] - b[2];
+      return x * y + y * z + z * x;
+    };
+    const push = (part: number) => {
+      heap.push(part);
+      let i = heap.length - 1;
+      while(i > 0){
+        const up = (i - 1) >> 1;
+        if(waste[heap[up]] >= waste[heap[i]]) break;
+        [heap[up], heap[i]] = [heap[i], heap[up]];
+        i = up;
+      }
+    };
+    const pop = () => {
+      const top = heap[0];
+      const last = heap.pop()!;
+      if(heap.length){
+        heap[0] = last;
+        let i = 0;
+        for(;;){
+          const l = i * 2 + 1, r = l + 1;
+          let m = i;
+          if(l < heap.length && waste[heap[l]] > waste[heap[m]]) m = l;
+          if(r < heap.length && waste[heap[r]] > waste[heap[m]]) m = r;
+          if(m == i) break;
+          [heap[m], heap[i]] = [heap[i], heap[m]];
+          i = m;
+        }
+      }
+      return top;
+    };
+    const polygonArea = (poly: number[][]) => {
+      let x = 0, y = 0, z = 0;
+      for(let i = 1; i + 1 < poly.length; i++){
+        const a = poly[0], b = poly[i], c = poly[i + 1];
+        const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        x += e1[1] * e2[2] - e1[2] * e2[1];
+        y += e1[2] * e2[0] - e1[0] * e2[2];
+        z += e1[0] * e2[1] - e1[1] * e2[0];
+      }
+      return Math.sqrt(x * x + y * y + z * z) / 2;
+    };
+    //the part of the polygon on one side of the plane: keep >= value (above) or <= value
+    const clip = (poly: number[][], axis: number, value: number, above: boolean) => {
+      const result: number[][] = [];
+      const inside = (v: number[]) => above ? v[axis] >= value : v[axis] <= value;
+      for(let i = 0; i < poly.length; i++){
+        const a = poly[i], b = poly[(i + 1) % poly.length];
+        if(inside(a)) result.push(a);
+        if(inside(a) != inside(b)){
+          const f = (value - a[axis]) / (b[axis] - a[axis]);
+          const v = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+          v[axis] = value;
+          result.push(v);
+        }
+      }
+      return result;
+    };
+    const polygonBox = (poly: number[][]) => {
+      const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+      for(const v of poly){
+        for(let a = 0; a < 3; a++){
+          b[a] = Math.min(b[a], v[a]);
+          b[a + 3] = Math.max(b[a + 3], v[a]);
+        }
+      }
+      return b;
+    };
+    //the triangle within the box of a part
+    const partPolygon = (part: number) => {
+      const t = triangles[part], b = boxes.slice(part * 6, part * 6 + 6);
+      let poly = [vertex(t, 0), vertex(t, 1), vertex(t, 2)];
+      for(let a = 0; a < 3 && poly.length; a++){
+        poly = clip(poly, a, b[a], true);
+        poly = clip(poly, a, b[a + 3], false);
+      }
+      return poly;
+    };
+
+    for(let t = 0; t < count; t++){
+      const poly = [vertex(t, 0), vertex(t, 1), vertex(t, 2)];
+      const b = polygonBox(poly);
+      triangles.push(t);
+      boxes.push(...b);
+      const e1 = [poly[1][0] - poly[0][0], poly[1][1] - poly[0][1], poly[1][2] - poly[0][2]];
+      const e2 = [poly[2][0] - poly[0][0], poly[2][1] - poly[0][1], poly[2][2] - poly[0][2]];
+      ideal[t] = (Math.abs(e1[1] * e2[2] - e1[2] * e2[1]) + Math.abs(e1[2] * e2[0] - e1[0] * e2[2]) + Math.abs(e1[0] * e2[1] - e1[1] * e2[0])) / 2;
+      area[t] = polygonArea(poly);
+      const transmissive = this.colors !== null && (this.colors[t] >>> 24) != 0;
+      waste.push(transmissive ? 0 : boxArea(b) - ideal[t]);
+      if(!transmissive) push(t);
+    }
+
+    const budget = Math.floor(count * (1 + SPLIT_BUDGET));
+    while(triangles.length < budget && heap.length){
+      const part = pop();
+      if(waste[part] <= 0) break;
+      const t = triangles[part];
+      const b = boxes.slice(part * 6, part * 6 + 6);
+      let axis = 0;
+      for(let a = 1; a < 3; a++) if(b[a + 3] - b[a] > b[axis + 3] - b[axis]) axis = a;
+      //the coarsest grid plane strictly inside the box
+      const lo = b[axis], hi = b[axis + 3];
+      let cell = 2 ** Math.ceil(Math.log2(hi - lo));
+      let plane = NaN;
+      for(let i = 0; i < 60; i++, cell /= 2){
+        const v = Math.floor(lo / cell + 1) * cell;
+        if(v > lo && v < hi){ plane = v; break; }
+      }
+      if(isNaN(plane)) continue;
+      const poly = partPolygon(part);
+      const below = clip(poly, axis, plane, false), above = clip(poly, axis, plane, true);
+      if(below.length < 3 || above.length < 3) continue;
+      [below, above].forEach((side, s) => {
+        const sb = polygonBox(side);
+        //within the box of the part: the clip is exact there
+        for(let a = 0; a < 3; a++){
+          sb[a] = Math.max(sb[a], b[a]);
+          sb[a + 3] = Math.min(sb[a + 3], b[a + 3]);
+        }
+        const share = area[t] ? polygonArea(side) / area[t] : 0;
+        let index = part;
+        if(s == 1){
+          index = triangles.length;
+          triangles.push(t);
+          boxes.push(...sb);
+          waste.push(0);
+        }else{
+          for(let k = 0; k < 6; k++) boxes[part * 6 + k] = sb[k];
+        }
+        waste[index] = boxArea(sb) - ideal[t] * share;
+        push(index);
+      });
+    }
+
+    //float boxes that hold the part: rounded outwards, at most to the box of the triangle
+    const n = triangles.length;
+    const min = new Float32Array(n * 3), max = new Float32Array(n * 3);
+    for(let i = 0; i < n; i++){
+      const t = triangles[i];
+      for(let a = 0; a < 3; a++){
+        const tMin = Math.min(p[idx[t * 3] * 3 + a], p[idx[t * 3 + 1] * 3 + a], p[idx[t * 3 + 2] * 3 + a]);
+        const tMax = Math.max(p[idx[t * 3] * 3 + a], p[idx[t * 3 + 1] * 3 + a], p[idx[t * 3 + 2] * 3 + a]);
+        const pad = 1e-6;
+        min[i * 3 + a] = Math.max(boxes[i * 6 + a] - pad, tMin);
+        max[i * 3 + a] = Math.min(boxes[i * 6 + a + 3] + pad, tMax);
+      }
+    }
+    return {triangles, min, max};
+  }
+
+  //binned SAH over the boxes of the parts (see splitTriangles), the leaves hold at most LEAF_SIZE parts. Reorders
+  //this.parts
+  private buildBVH(boxMin: Float32Array, boxMax: Float32Array) {
+    const count = this.partCount;
+    const centroid = new Float32Array(count * 3);
     for(let t = 0; t < count; t++){
       for(let a = 0; a < 3; a++){
-        const x = p[idx[t * 3] * 3 + a], y = p[idx[t * 3 + 1] * 3 + a], z = p[idx[t * 3 + 2] * 3 + a];
-        boxMin[t * 3 + a] = Math.min(x, y, z);
-        boxMax[t * 3 + a] = Math.max(x, y, z);
         centroid[t * 3 + a] = (boxMin[t * 3 + a] + boxMax[t * 3 + a]) / 2;
       }
     }
-    const order = this.order;
+    const order = this.parts;
     //the bins of one axis, and the boxes of the sides of the splits between them: min xyz and max xyz each
     const binCount = new Uint32Array(BIN_COUNT);
     const binBox = new Float64Array(BIN_COUNT * 6);
@@ -434,14 +613,14 @@ export default class LightmapMesh {
     const nodeCount = this.nodeCount4 = bvh4.length;
     const nodeOffset = 1;
     const triangleOffset = nodeOffset + nodeCount * NODE_VEC4S;
-    const shadeOffset = triangleOffset + this.triangleCount * TRIANGLE_VEC4S;
+    const shadeOffset = triangleOffset + this.partCount * TRIANGLE_VEC4S;
     const chartOffset = shadeOffset + this.triangleCount * SHADE_VEC4S;
     const vec4Count = chartOffset + this.chartCount;
     const buffer = new ArrayBuffer(vec4Count * 16);
     const f = new Float32Array(buffer);
     const u = new Uint32Array(buffer);
 
-    u.set([nodeOffset, triangleOffset, chartOffset, this.triangleCount], 0);
+    u.set([nodeOffset, triangleOffset, chartOffset, shadeOffset], 0);
 
     bvh4.forEach(({nodes, children}, i) => {
       const o = (nodeOffset + i * NODE_VEC4S) * 4;
@@ -458,26 +637,34 @@ export default class LightmapMesh {
     });
 
     const p = this.positions, nm = this.normals, idx = this.indices;
-    for(let i = 0; i < this.triangleCount; i++){
-      const t = this.order[i];
+    //a part of every triangle, where the shade section finds its corners
+    const firstPart = new Uint32Array(this.triangleCount);
+    for(let i = this.partCount - 1; i >= 0; i--){
+      const t = this.parts[i];
+      firstPart[t] = i;
       const o = (triangleOffset + i * TRIANGLE_VEC4S) * 4;
-      const so = (shadeOffset + i * SHADE_VEC4S) * 4;
-      const v = [idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]];
-      const normal = (k: number) => this.packNormal(nm[v[k] * 3], nm[v[k] * 3 + 1], nm[v[k] * 3 + 2]);
       for(let k = 0; k < 3; k++){
-        f.set(p.subarray(v[k] * 3, v[k] * 3 + 3), o + k * 4);
+        f.set(p.subarray(idx[t * 3 + k] * 3, idx[t * 3 + k] * 3 + 3), o + k * 4);
       }
       //a triangle a ray can pass through is flagged in its chart (MESH_TRANSMIT_FLAG of rayTraceScene.wgsl), so the
       //traversal sees it in the vec4 of the hit test
       const transmissive = this.colors !== null && (this.colors[t] >>> 24) != 0;
       u[o + 3] = (this.charts[t] | (transmissive ? MESH_TRANSMIT_FLAG : 0)) >>> 0;
-      u[o + 7] = normal(0);
-      u[o + 11] = normal(1);
-      f.set(this.chartCoords.subarray(t * 6, t * 6 + 4), so);
-      f.set(this.chartCoords.subarray(t * 6 + 4, t * 6 + 6), so + 4);
-      u[so + 6] = normal(2);
+      u[o + 7] = t;
+    }
+    for(let t = 0; t < this.triangleCount; t++){
+      const so = (shadeOffset + t * SHADE_VEC4S) * 4;
+      const normal = (k: number) => {
+        const v = idx[t * 3 + k] * 3;
+        return this.packNormal(nm[v], nm[v + 1], nm[v + 2]);
+      };
+      f.set(this.chartCoords.subarray(t * 6, t * 6 + 6), so);
       //white and opaque without colors
-      u[so + 7] = this.colors ? this.colors[t] : 0x00ffffff;
+      u[so + 6] = this.colors ? this.colors[t] : 0x00ffffff;
+      u[so + 7] = firstPart[t];
+      u[so + 8] = normal(0);
+      u[so + 9] = normal(1);
+      u[so + 10] = normal(2);
     }
 
     for(let c = 0; c < this.chartCount; c++){

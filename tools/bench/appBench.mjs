@@ -2,6 +2,7 @@
 // checked out in a git worktree under tools/bench/out for the run). Each source gets a dev server of its own.
 //
 //   npm run bench:app -- [timing|modes|shots] [--sources HEAD,work] [--runs 4] [--seconds 8] [--frames 1000]
+//     [--mode groundTruth]
 //     [--chrome path] [--headful]
 //
 // timing (default): the GPU time per frame (Profiler) of
@@ -12,8 +13,8 @@
 //   source varies by about 3%
 // modes: every draw mode for a short while, its GPU time per frame and the errors and warnings of the page. A smoke test
 //   of the shaders that include a changed file, not a benchmark: the lightmap modes converge faster when they are faster
-// shots: groundTruth after --frames frames, switched to at the same frame number, so 2 sources that trace the same
-//   hits give the same image. Saves the screenshots to tools/bench/out and compares them to the first source
+// shots: groundTruth (or the draw mode of --mode) after --frames frames, switched to at the same frame number, so 2
+//   sources that trace the same hits give the same image. Saves the screenshots to tools/bench/out and compares them to the first source
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer } from 'vite';
@@ -25,6 +26,7 @@ const sources = option('sources', 'HEAD,work').split(',');
 const runs = parseInt(option('runs', '4'));
 const seconds = parseFloat(option('seconds', '8'));
 const frames = parseInt(option('frames', '1000'));
+const shotMode = option('mode', 'groundTruth');
 
 const here = path.join(repo, 'tools/bench');
 const mainFile = path.join(here, 'appBench.main.ts').replace(/\\/g, '/');
@@ -167,7 +169,7 @@ try {
     const shots = [];
     for (const s of servers) {
       const { page, errors } = await open(s.url);
-      await page.evaluate(async (setup, frames) => {
+      await page.evaluate(async (setup, frames, shotMode) => {
         eval(setup);
         const b = window.__bench;
         //the frame loop of IrradianceCache.update, wrapped (it requests this.update): groundTruth from frame 400 on, so
@@ -176,14 +178,14 @@ try {
         const ic = b.ic, time = ic.renderer.time, update = ic.update.bind(ic);
         await new Promise(resolve => {
           ic.update = (t) => {
-            if (time.frameNumber == 400) b.draw.drawMode.setValue(b.modeNames.indexOf('groundTruth'));
+            if (time.frameNumber == 400) b.draw.drawMode.setValue(b.modeNames.indexOf(shotMode));
             if (time.frameNumber >= 400 + frames) return resolve();
             update(t);
           };
         });
         await b.wait(500);
-      }, setup, frames);
-      const file = path.join(outDir, `shot-${safeName(s.source)}.png`);
+      }, setup, frames, shotMode);
+      const file = path.join(outDir, `shot-${safeName(shotMode)}-${safeName(s.source)}.png`);
       await page.screenshot({ path: file });
       await page.close();
       shots.push(file);

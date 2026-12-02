@@ -65,7 +65,7 @@ for (const [index, source] of sources.entries()) {
           const t0 = performance.now();
           const mesh = new LightmapMesh(geometry.positions, geometry.normals, geometry.uvs, geometry.indices, colors);
           const buildMs = performance.now() - t0;
-          return { data: mesh.data, order: mesh.order, buildMs, triangleCount: mesh.triangleCount, bvhDepth: mesh.bvhDepth,
+          return { data: mesh.data, order: mesh.order, buildMs, triangleCount: mesh.triangleCount, bvhDepth: mesh.bvhDepth, parts: mesh.partCount,
             nodes: mesh.nodeCount4 ?? mesh.nodeCount.length, stack: mesh.stackNeed,
             center: [mesh.sourceCenter.x, mesh.sourceCenter.y, mesh.sourceCenter.z], sourceScale: mesh.sourceScale,
             half: [mesh.halfExtents.x, mesh.halfExtents.y, mesh.halfExtents.z] };

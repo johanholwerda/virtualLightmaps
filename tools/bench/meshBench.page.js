@@ -33,6 +33,9 @@ fn trace_main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
 }
 `;
 
+//the triangle of the source mesh of a hit: a mesh with an order (an older LightmapMesh) hits the triangles in BVH order
+const sourceTriangle = (m, t) => m.order ? m.order[t] : t;
+
 function mulberry32(a) {
   return () => {
     a |= 0; a = a + 0x6D2B79F5 | 0;
@@ -72,7 +75,7 @@ window.runBench = async (c) => {
     let m = mod.buildMesh(glb.slice(0));
     const firstMs = m.buildMs;
     m = mod.buildMesh(glb.slice(0));
-    log(name, 'triangles', m.triangleCount, 'nodes', m.nodes, 'stack worst case', m.stack ?? '-', 'binary depth', m.bvhDepth, 'build ms', firstMs.toFixed(0), m.buildMs.toFixed(0), 'bytes', m.data.byteLength);
+    log(name, 'triangles', m.triangleCount, 'parts', m.parts ?? '-', 'nodes', m.nodes, 'stack worst case', m.stack ?? '-', 'binary depth', m.bvhDepth, 'build ms', firstMs.toFixed(0), m.buildMs.toFixed(0), 'bytes', m.data.byteLength);
     const meshBuffer = device.createBuffer({ size: m.data.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(meshBuffer, 0, m.data);
     device.pushErrorScope('validation');
@@ -267,7 +270,7 @@ window.runBench = async (c) => {
         if (isShadow) continue;
         if (Math.abs(a[o] - b[o]) > 1e-4 * Math.max(1, a[o])) dist++;
         if (au[o + 2] != bu[o + 2]) model++;
-        else if (au[o + 2] == 0 && base.order[au[o + 1]] != v.m.order[bu[o + 1]]) tri++;
+        else if (au[o + 2] == 0 && sourceTriangle(base, au[o + 1]) != sourceTriangle(v.m, bu[o + 1])) tri++;
       }
       if (mod_has_stack[v.name]) {
         const hist = {};

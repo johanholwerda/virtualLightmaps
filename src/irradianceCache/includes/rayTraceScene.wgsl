@@ -55,19 +55,20 @@ const PRIMITIVE_MESH = 3u;
 //the triangle mesh of the mesh models, see LightmapMesh.ts. Declared here instead of in the including shaders, at a
 //binding they leave free. Bind it with Scene.bind
 @group(0) @binding(16) var<storage, read> meshBuffer : array<vec4<f32>>;
-//vec4s per triangle in the hit section (what intersectTriangle reads) and in the shade section, see getMeshTriangle
+//vec4s per part of a triangle in the hit section (what intersectTriangle reads), and per triangle in the shade section,
+//see getMeshTriangle
 const MESH_TRIANGLE_SIZE = 3u;
-const MESH_SHADE_SIZE = 2u;
+const MESH_SHADE_SIZE = 3u;
 //vec4s per node of the BVH: the min x, max x, min y, max y, min z and max z of its 4 children, then the children. See
 //LightmapMesh.pack
 const MESH_NODE_SIZE = 7u;
-//a child that is a leaf: MESH_LEAF | first triangle << 3 | triangle count - 1. Else a node index, or MESH_EMPTY
+//a child that is a leaf: MESH_LEAF | first part << 3 | part count - 1. Else a node index, or MESH_EMPTY
 const MESH_LEAF = 0x80000000u;
 const MESH_EMPTY = 0xFFFFFFFFu;
 //MESH_STACK_SIZE of LightmapMesh.ts
 const MESH_STACK_SIZE = 32u;
 const MESH_NONE = 0xFFFFFFFFu;
-//the closest triangle of the last traceMesh
+//the closest triangle of the last traceMesh, of the source mesh (not a part, see getMeshPartOffset)
 var<private> meshHitTriangle: u32;
 
 struct MeshTriangle {
@@ -82,18 +83,23 @@ struct MeshTriangle {
 	c2 : vec2<f32>,
 }
 
-fn getMeshTriangleOffset(triangle: u32) -> u32 {
-	return bitcast<u32>(meshBuffer[0].y) + triangle * MESH_TRIANGLE_SIZE;
+//a part of a triangle in the hit section, see LightmapMesh.splitTriangles: v0 + chart, v1 + triangle, v2. A large
+//triangle is cut into parts with smaller boxes, every part holds the whole triangle
+fn getMeshPartOffset(part: u32) -> u32 {
+	return bitcast<u32>(meshBuffer[0].y) + part * MESH_TRIANGLE_SIZE;
 }
 
-//the shade section is after the hit section of all triangles
+//a triangle in the shade section: c0 + c1, c2 + albedo + a part of it, n0 + n1 + n2. The normals octahedral, see
+//LightmapMesh.packNormal
 fn getMeshShadeOffset(triangle: u32) -> u32 {
-	let header = meshBuffer[0];
-	return bitcast<u32>(header.y) + bitcast<u32>(header.w) * MESH_TRIANGLE_SIZE + triangle * MESH_SHADE_SIZE;
+	return bitcast<u32>(meshBuffer[0].w) + triangle * MESH_SHADE_SIZE;
 }
 
-//a triangle: in the hit section v0 + chart, v1 + n0, v2 + n1, in the shade section c0 + c1, c2 + n2 + albedo. The
-//normals octahedral, see LightmapMesh.packNormal
+//the corners of a triangle, in the hit section
+fn getMeshTriangleOffset(triangle: u32) -> u32 {
+	return getMeshPartOffset(bitcast<u32>(meshBuffer[getMeshShadeOffset(triangle) + 1u].w));
+}
+
 fn getMeshTriangle(triangle: u32) -> MeshTriangle {
 	let o = getMeshTriangleOffset(triangle);
 	let s = getMeshShadeOffset(triangle);
@@ -122,15 +128,13 @@ fn meshDecodeNormal(packed: f32) -> vec3<f32> {
 //the local position (xyz) and the local normal (w, packed) of a corner of a triangle, for drawing the mesh
 fn getMeshVertex(triangle: u32, corner: u32) -> vec4<f32> {
 	let o = getMeshTriangleOffset(triangle);
-	//the normal of v0 is next to v1, of v1 next to v2
-	let normal = select(meshBuffer[o + corner + 1u].w, meshBuffer[getMeshShadeOffset(triangle) + 1u].z, corner == 2u);
-	return vec4(meshBuffer[o + corner].xyz, normal);
+	return vec4(meshBuffer[o + corner].xyz, meshBuffer[getMeshShadeOffset(triangle) + 2u][corner]);
 }
 
 //the albedo of a triangle (rgb, times the color of the model) and the chance a ray passes through it (a), rgba8 unorm.
 //See LightmapMesh.packColor
 fn getMeshTriangleAlbedo(triangle: u32) -> vec4<f32> {
-	return unpack4x8unorm(bitcast<u32>(meshBuffer[getMeshShadeOffset(triangle) + 1u].w));
+	return unpack4x8unorm(bitcast<u32>(meshBuffer[getMeshShadeOffset(triangle) + 1u].z));
 }
 
 fn getMeshTriangleColor(triangle: u32) -> vec3<f32> {
@@ -206,8 +210,8 @@ fn getMeshBarycentrics(t: MeshTriangle, p: vec3<f32>) -> vec2<f32> {
 
 //the distance along the ray (x) and the barycentrics (yz) of the hit, x is MAX_DIST on a miss. w: whether a ray can pass
 //through the triangle (MESH_TRANSMIT_FLAG), 1 or 0. Moeller-Trumbore, both sides
-fn intersectTriangle(ro: vec3<f32>, rd: vec3<f32>, triangle: u32) -> vec4<f32> {
-	let o = getMeshTriangleOffset(triangle);
+fn intersectTriangle(ro: vec3<f32>, rd: vec3<f32>, part: u32) -> vec4<f32> {
+	let o = getMeshPartOffset(part);
 	let a = meshBuffer[o];
 	let v0 = a.xyz;
 	let e1 = meshBuffer[o + 1u].xyz - v0;
@@ -256,7 +260,7 @@ fn traceMesh(ro: vec3<f32>, rd: vec3<f32>, distBound: vec2<f32>, anyHit: bool, m
 			for(var i = 0u; i < count; i++){
 				let hit = intersectTriangle(ro, rd, first + i);
 				if(hit.x >= distBound.x && hit.x < best.x){
-					if(hit.w > 0. && passSurface(ro, rd, hit.x, first + i, modelIndex)){
+					if(hit.w > 0. && passSurface(ro, rd, hit.x, bitcast<u32>(meshBuffer[getMeshPartOffset(first + i) + 1u].w), modelIndex)){
 						continue;
 					}
 					best = hit.xyz;
@@ -316,16 +320,19 @@ fn traceMesh(ro: vec3<f32>, rd: vec3<f32>, distBound: vec2<f32>, anyHit: bool, m
 		}
 	}
 
-	meshHitTriangle = bestTriangle;
 	if(bestTriangle == MESH_NONE){
+		meshHitTriangle = MESH_NONE;
 		return vec4(0., 0., 0., MAX_DIST);
 	}
-	let o = getMeshTriangleOffset(bestTriangle);
+	//bestTriangle is a part
+	let o = getMeshPartOffset(bestTriangle);
 	let v0 = meshBuffer[o];
 	let v1 = meshBuffer[o + 1u];
 	let v2 = meshBuffer[o + 2u];
+	meshHitTriangle = bitcast<u32>(v1.w);
+	let normals = meshBuffer[getMeshShadeOffset(meshHitTriangle) + 2u];
 	let w = vec3(1. - best.y - best.z, best.y, best.z);
-	var n = meshDecodeNormal(v1.w) * w.x + meshDecodeNormal(v2.w) * w.y + meshDecodeNormal(meshBuffer[getMeshShadeOffset(bestTriangle) + 1u].z) * w.z;
+	var n = meshDecodeNormal(normals.x) * w.x + meshDecodeNormal(normals.y) * w.y + meshDecodeNormal(normals.z) * w.z;
 	let geometric = cross(v1.xyz - v0.xyz, v2.xyz - v0.xyz);
 	n = select(n, -n, dot(geometric, rd) > 0.);
 	return vec4(normalize(n), best.x);
