@@ -24,3 +24,6 @@ node_modules
 build/*
 single-build/*
 dist/*
+
+# benchmark output, see tools/bench
+tools/bench/out/
