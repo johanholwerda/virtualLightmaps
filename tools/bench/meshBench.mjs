@@ -6,7 +6,10 @@
 // Identical sources differ by about 1% in the median.
 //
 //   npm run bench:mesh -- [--sources HEAD,work] [--rounds 9] [--target 60] [--views 8] [--w 512] [--h 256]
-//     [--chrome path] [--headful]
+//     [--define NAME,NAME] [--chrome path] [--headful]
+//
+// --define: #defines for the shader of every source (see DefineUtils), like the #define MESH_STACK_SHARED of the compute
+// shaders that trace
 //
 // A source: `work` (the working tree), a git ref, or a folder with a LightmapMesh.ts and a rayTraceScene.wgsl (to try
 // a change without a commit). The results go to tools/bench/out/meshBench-<time>.json
@@ -25,6 +28,7 @@ const config = {
   w: parseInt(option('w', '512')),
   h: parseInt(option('h', '256')),
   targetMs: parseFloat(option('target', '60')),
+  defines: option('define', '').split(',').filter(d => d),
 };
 
 const MESH = 'src/irradianceCache/scene/LightmapMesh.ts';
@@ -43,7 +47,9 @@ for (const [index, source] of sources.entries()) {
         import LightmapMesh from ${imports(files[MESH])};
         import wgslText from ${imports(files[SHADER])};
         import LogGL from 'webGPU-framework/renderer/core/LogGL';
+        import DefineUtils from 'webGPU-framework/renderer/material/shaderUtils/DefineUtils';
         export const wgsl = wgslText;
+        export const preprocess = (code, defines) => DefineUtils.preprocess(code, new Map(defines.map(d => [d, true])));
         const STONE = [.8, .8, .8];
         const COLORS = {14: [.1, .7, .15], 15: [.1, .25, .85], 16: [.85, .1, .08], 17: [.1, .25, .85], 18: [.85, .1, .08], 19: [.1, .7, .15]};
         const T = Math.sqrt(.5);

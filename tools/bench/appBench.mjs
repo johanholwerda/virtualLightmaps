@@ -62,7 +62,8 @@ try {
     const errors = [];
     page.on('pageerror', e => errors.push('pageerror ' + e.message));
     page.on('console', m => {
-      if ((m.type() == 'error' || m.type() == 'warning') && !m.text().includes('404') && !m.text().includes('powerPreference')) errors.push(`${m.type()} ${m.text()}`);
+      //Chrome reports WGSL and validation errors as warn
+      if (['error', 'warn', 'warning'].includes(m.type()) && !m.text().includes('404') && !m.text().includes('powerPreference')) errors.push(`${m.type()} ${m.text().split(/\r?\n/)[0]}`);
     });
     await page.goto(url);
     await page.waitForFunction(() => window.__bench?.ready, { timeout: 120000, polling: 200 });
@@ -113,6 +114,8 @@ try {
         }, setup, seconds);
         await page.close();
         all[idx].push(res);
+        //a pipeline that failed draws nothing, and times nothing
+        if (!(res.lightmap.total > 0 && res.groundTruth.total > 0)) errors.push('no GPU time: nothing was drawn');
         const top = (m) => Object.entries(m.passes).sort((a, b) => b[1] - a[1])[0];
         console.log(`run ${r} ${sources[idx]}: lightmap ${res.lightmap.total.toFixed(2)}ms (${top(res.lightmap)[0]} ${top(res.lightmap)[1].toFixed(2)}),`
           + ` groundTruth ${res.groundTruth.total.toFixed(2)}ms${errors.length ? '  ERRORS ' + errors.join(' | ') : ''}`);

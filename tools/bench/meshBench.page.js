@@ -76,13 +76,14 @@ window.runBench = async (c) => {
     const meshBuffer = device.createBuffer({ size: m.data.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(meshBuffer, 0, m.data);
     device.pushErrorScope('validation');
-    const module = device.createShaderModule({ code: PRELUDE + mod.wgsl + kernelFor(mod.wgsl) });
+    const wgsl = mod.preprocess(mod.wgsl, c.defines);
+    const module = device.createShaderModule({ code: PRELUDE + wgsl + kernelFor(wgsl) });
     const ci = await module.getCompilationInfo();
     for (const msg of ci.messages) if (msg.type == 'error') log(name, 'WGSL', msg.lineNum, msg.message);
     const pipeline = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'trace_main', constants: { TRACK_HIT_MODEL: 1 } } });
     const err = await device.popErrorScope();
     if (err) throw new Error(name + ': ' + err.message);
-    mod_has_stack[name] = mod.wgsl.includes('meshStackMax');
+    mod_has_stack[name] = wgsl.includes('meshStackMax');
     variants.push({ name, m, meshBuffer, pipeline, buildMs: m.buildMs, buildMsCold: firstMs });
   }
 

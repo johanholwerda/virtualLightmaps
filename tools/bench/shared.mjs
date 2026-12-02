@@ -29,7 +29,7 @@ export const safeName = (name) => name.replace(/[^A-Za-z0-9_.-]/g, '_');
 export const getFiles = (source, files) => {
   if (source == 'work') return Object.fromEntries(files.map(f => [f, path.join(repo, f)]));
   if (fs.existsSync(source) && fs.statSync(source).isDirectory()) {
-    return Object.fromEntries(files.map(f => [f, path.join(source, path.basename(f))]));
+    return Object.fromEntries(files.map(f => [f, path.resolve(source, path.basename(f))]));
   }
   if (!isRef(source)) throw new Error(`${source}: not "work", a folder or a git ref`);
   const dir = path.join(outDir, 'refs', safeName(source));
