@@ -4,12 +4,12 @@ import ParamBool from "webGPU-framework/utils/params/ParamBool";
 import ParamFloat from "webGPU-framework/utils/params/ParamFloat";
 import ParamColor from "webGPU-framework/utils/params/ParamColor";
 import ParamBase, { type ParamMaterial } from "webGPU-framework/utils/params/ParamBase";
-import Scene from "./Scene";
+import Scene, { NOON_SUN_DIRECTION } from "./Scene";
 
-//the sun at its highest, the sunDirection the scene was made for (see the cubes in Scene.createBuilding)
-const NOON = new Vector3(.75, 1, .5).normalize();
+//the sun at its highest, the sunDirection the scene was made for
+const NOON = NOON_SUN_DIRECTION;
 //on the horizon, at right angles to NOON. The sun goes around the axis between the two
-const SUNRISE = new Vector3(.5, 0, -.75).normalize();
+const SUNRISE = new Vector3(NOON.z, 0, -NOON.x).normalize();
 //the angle of the sun on its circle at the start and the end of the day, just above the horizon
 const DAY_START_ANGLE = .12;
 //the part of the loop the sun is up, the rest is a short night back to the morning

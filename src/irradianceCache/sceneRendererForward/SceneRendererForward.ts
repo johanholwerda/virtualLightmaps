@@ -29,7 +29,8 @@ export default class SceneRendererForward {
 
     this.material = new VertexFragmentShader(renderer, 'forward', forward, {includes: [rayTraceScene, hash, normalPacking, gBufferPacking]});
     this.meshMaterial = new VertexFragmentShader(renderer, 'forwardMesh', forwardMesh, {includes: [rayTraceScene, normalPacking, gBufferPacking]});
-    this.meshMaterial.cullMode = 'back';
+    //both sides, like the ray tracer: see forwardMesh.wgsl
+    this.meshMaterial.cullMode = 'none';
   }
 
   public init(scene:Scene){

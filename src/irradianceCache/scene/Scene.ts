@@ -6,8 +6,9 @@ import ShaderBase from "webGPU-framework/renderer/material/ShaderBase";
 import LogGL from "webGPU-framework/renderer/core/LogGL";
 import ModelBVH from "./ModelBVH";
 import BlueNoiseTexture2D16Bits from "webGPU-framework/utils/texture/BlueNoiseTexture2D16Bits";
-import JSONLoader from "webGPU-framework/utils/loaders/JSONLoader";
+import ArrayBufferLoader from "webGPU-framework/utils/loaders/ArrayBufferLoader";
 import LightmapMesh from "./LightmapMesh";
+import GLBGeometry from "./GLBGeometry";
 import Ray from "webGPU-framework/renderer/math/Ray";
 
 export enum PrimitiveType {
@@ -22,38 +23,47 @@ export class Model{
   public primitiveType:PrimitiveType = PrimitiveType.SPHERE
   public color:Vector3 = new Vector3(1, 1, 1);
   public transform: Transform = new Transform();
+  //false: a click doesn't select it, see pick. For Sponza, whose box holds the camera
+  public pickable = true;
 }
 
-//the building of createBuilding, in m. x is the width, z the length. The pillars stand on a grid of pillarSpacing (a tile)
-//from the corner, so the sizes are multiples of the spacing and the block is centered on the grid like the building.
-//An outer building of 12 x 9 tiles around an atrium, with an inner building of 6 x 3 tiles in the middle of it. Between them
-//a ring of 2 tiles that is open to the sky. The camera goes around the inner building, it hides what was seen before
-export const buildingLayout = {
-  pillarSpacing: 4,
-  width: 48,
-  length: 36,
-  floorHeight: 4,
-  floorCount: 2,
-  //the galleries around the atrium and around the block, with floors and a roof over them
-  galleryDepth: 4,
-  //the solid core of the inner building, from the ground to the roof
-  blockWidth: 16,
-  blockLength: 4,
+//the sun at noon, see DayCycle. Steep and mostly along the courtyard of Sponza (x), so a strip of its floor and the wall
+//on the -z side of it are in the sun
+export const NOON_SUN_DIRECTION = new Vector3(.35, 1, .12).normalize();
+
+//the export of Crytek Sponza scales its cm by .008. 1.25 more makes them m
+const SPONZA_SCALE = 1.25;
+//the albedo of the materials of Sponza (by their index in the .glb), the textures are not used yet. The stone is almost
+//white, the curtains and the banners bright. The materials of the plants and the chains are alpha masked: without
+//their textures they would be solid quads, so they are left out
+const SPONZA_STONE = new Vector3(.8, .8, .8);
+const SPONZA_COLORS: {[material: number]: Vector3} = {
+  //the curtains, between the arches of the first floor
+  14: new Vector3(.1, .7, .15),
+  15: new Vector3(.1, .25, .85),
+  16: new Vector3(.85, .1, .08),
+  //the banners, on the first floor
+  17: new Vector3(.1, .25, .85),
+  18: new Vector3(.85, .1, .08),
+  19: new Vector3(.1, .7, .15),
 };
 
 /*
-A building of about 1700 boxes, more surface than the irradiance caches can cover.
+Crytek Sponza: a single MESH model of about 230k triangles with an albedo per triangle (see LightmapMesh), and a
+sphere and a cylinder in its courtyard that can be dragged.
 sceneBuffer holds the BVH models in BVH order, then the other models, then the sky.
-The BVH models are the static axis aligned cubes: their box is the BVH leaf (see ModelBVH). The other static models and the
-dynamic ones (so they can be animated) are traced one by one, and the sky when nothing else is hit.
+The BVH models are the static axis aligned cubes: their box is the BVH leaf (see ModelBVH), there are none at the
+moment. The other static models and the dynamic ones (so they can be animated) are traced one by one, and the sky when
+nothing else is hit.
 Every model but the sky can be moved, see moveModel. The models keep their index, the virtual lightmap uses it
  */
 export default class Scene {
   private renderer:Renderer;
-  //the sky sphere encloses the building, see createSky
-  private readonly skyRadius: number;
-  //half the size of the cube around the origin that contains the scene, sky included. A power of 2, the root of the octree
-  public readonly size: number;
+  //the sky sphere encloses Sponza, see createSponza
+  private skyRadius = 0;
+  //half the size of the cube around the origin that contains the scene, sky included. A power of 2, the root of the
+  //octree. Needed before Sponza is loaded, createSponza checks it
+  public readonly size = 32;
   public models: Model[] = [];
   private staticModels: Model[] = [];
   //the static axis aligned cubes, in the order of the leaves of the first BVH. The first models of sceneBuffer
@@ -67,7 +77,7 @@ export default class Scene {
   private bvhRefitted = false;
   private dynamicModels: Model[] = [];
   private sky!: Model;
-  public sunDirection = new Vector3(.75, 1, .5).normalize();
+  public sunDirection = NOON_SUN_DIRECTION.clone();
   //the sun and the sky move (see DayCycle) or a model is dragged (see SceneEditor): the accumulations keep taking samples
   //where they would stop at their maximum
   public lightChanging = false;
@@ -83,7 +93,7 @@ export default class Scene {
   //the triangle mesh of the MESH models, see LightmapMesh
   public meshBuffer!:GPUBuffer;
   public mesh!:LightmapMesh;
-  private meshLoader: JSONLoader;
+  private sponzaLoader: ArrayBufferLoader;
   public readonly instanceOffsets: number[] = [];
   public readonly instanceCounts: number[] = [];
   //the sky is a single instance after all types
@@ -103,36 +113,33 @@ export default class Scene {
 
   constructor(renderer:Renderer, preloader:WebGPUPreLoader){
     this.renderer = renderer;
-    const {width, length, floorHeight, floorCount} = buildingLayout;
-    //past the farthest corner of the roof. That corner has to stay within SKY_RADIUS of rayTraceScene.wgsl (.99 of the
-    //radius), or isSky takes it for the sky
-    this.skyRadius = Math.hypot(width / 2, floorHeight * floorCount + .1, length / 2) + .5;
-    this.size = Math.pow(2, Math.ceil(Math.log2(this.skyRadius)));
     this.blueNoise = new BlueNoiseTexture2D16Bits(renderer, preloader);
-    //has lightmap UVs (aUV0), mirrored: see LightmapMesh.createCharts
-    this.meshLoader = new JSONLoader(preloader, import('../data/BattleHelmet.json?url'));
+    //the geometry only, its UVs (of the textures) are the lightmap UVs: see LightmapMesh.createCharts
+    this.sponzaLoader = new ArrayBufferLoader(preloader, import('../data/sponza-palace/source/scene.glb?url'));
   }
 
-  //cameraPath: the random cubes stay clear of it, see RANDOM_CUBES_CLEAR_PATH of IrradianceCacheDraw
-  public init(cameraPath:Vector3[] = []) {
-    this.mesh = LightmapMesh.fromJSON(this.meshLoader.data);
+  public init() {
+    const buildStart = performance.now();
+    this.createSponza();
+    if(LogGL.ENABLED) LogGL.log('scene: Sponza mesh made in', (performance.now() - buildStart).toFixed(0), 'ms');
     this.meshBuffer = this.renderer.createBuffer(this.mesh.data.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     this.renderer.writeBuffer(this.meshBuffer, this.mesh.data);
-
-    this.createBuilding(cameraPath);
+    this.createDynamicModels();
+    this.sky = this.createSky(this.skyRadius);
 
     const isBVHModel = (model:Model) => model.primitiveType == PrimitiveType.CUBE && this.isAxisAligned(model);
     //ordered by a first build, so the boxes that are close in the BVH are close in sceneBuffer. Their indices are the
     //leaves of the BVH, also of the ones made again when a box moves
     const bvhModels = this.staticModels.filter(isBVHModel);
     this.bvhModels = this.createBVH(bvhModels).order.map(i => bvhModels[i]);
-    const buildStart = performance.now();
+    const bvhStart = performance.now();
     const bvh = this.bvh = this.createBVH(this.bvhModels);
-    const buildTime = performance.now() - buildStart;
+    const buildTime = performance.now() - bvhStart;
     this.models = [...this.bvhModels, ...this.staticModels.filter(model => !isBVHModel(model)), ...this.dynamicModels, this.sky];
-    //the model target of the gBuffer packs both into 16 bits, see packModelTriangle in gBuffer.wgsl
-    if(this.models.length > 0x10000) throw new Error(`Scene: ${this.models.length} models, the gBuffer holds at most 65536`);
-    if(this.mesh.triangleCount > 0x10000) throw new Error(`Scene: ${this.mesh.triangleCount} mesh triangles, the gBuffer holds at most 65536`);
+    //the model target of the gBuffer packs both into 32 bits, see packModelTriangle in gBuffer.wgsl
+    const modelMax = 2 ** (32 - Scene.gBufferTriangleBits), triangleMax = 2 ** Scene.gBufferTriangleBits;
+    if(this.models.length > modelMax) throw new Error(`Scene: ${this.models.length} models, the gBuffer holds at most ${modelMax}`);
+    if(this.mesh.triangleCount > triangleMax) throw new Error(`Scene: ${this.mesh.triangleCount} mesh triangles, the gBuffer holds at most ${triangleMax}`);
 
     this.sceneData = new Float32Array(this.models.length * this.floatsPerPrimitive);
     this.sceneBuffer = this.renderer.createBuffer( this.sceneData.length * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
@@ -171,7 +178,7 @@ export default class Scene {
     let closest = Infinity;
     let picked: Model | null = null;
     for(const model of this.models){
-      if(model === this.sky) continue;
+      if(model === this.sky || !model.pickable) continue;
       //into the space of the model. The direction is not normalized, so the distance along it is the world distance
       const inverse = model.transform.worldMatrix.inverse;
       origin.copy(ray.origin).transform(inverse);
@@ -259,6 +266,9 @@ export default class Scene {
     this.renderer.writeBuffer(this.modelIndicesByType, this.instanceIndices);
   }
 
+  //GBUFFER_TRIANGLE_BITS of gBuffer.wgsl
+  private static readonly gBufferTriangleBits = 18;
+
   //BVH_STACK_SIZE of rayTraceScene.wgsl. A larger stack costs registers: 32 made updateOctree 1.09x slower
   private static readonly bvhStackSize = 16;
 
@@ -314,334 +324,52 @@ export default class Scene {
     for(const shader of this.pathTraceShaders) shader.setConstant('BLUE_NOISE', enabled);
   }
 
-  //floors with pillars and outer walls, around an atrium that is open to the sky with a block in the middle. All boxes are
-  //axis aligned, so they all go in the BVH
-  private createBuilding(cameraPath:Vector3[]){
-    const {pillarSpacing, width, length, floorHeight, floorCount, galleryDepth, blockWidth, blockLength} = buildingLayout;
-    const stone = new Vector3(.8, .78, .72);
-    const slab = .2;
-    const wall = .2;
-    //half sizes of the atrium, the inner building and its block
-    const atriumX = width / 2 - galleryDepth, atriumZ = length / 2 - galleryDepth;
-    const innerX = blockWidth / 2 + galleryDepth, innerZ = blockLength / 2 + galleryDepth;
-    const blockX = blockWidth / 2, blockZ = blockLength / 2;
+  //Sponza from its .glb, at its place in it (in m, see SPONZA_SCALE): its floor is at about 0 and its courtyard, open to
+  //the sky, goes from about -10.5 to 7 in x and -2 to 1 in z. Its roof is at about 13 m. Sets the sky radius
+  private createSponza(){
+    const geometry = new GLBGeometry(this.sponzaLoader.data, material => material.alphaMode == 'MASK' || material.alphaMode == 'BLEND');
+    const materialColors = geometry.materials.map((_, i) => {
+      const color = SPONZA_COLORS[i] ?? SPONZA_STONE;
+      return LightmapMesh.packColor(color.x, color.y, color.z);
+    });
+    const colors = geometry.triangleMaterials.map(material => materialColors[material]);
+    this.mesh = new LightmapMesh(geometry.positions, geometry.normals, geometry.uvs, geometry.indices, colors);
 
-    //the ground, its top is at slab / 2
-    this.addBox(new Vector3(0, 0, 0), new Vector3(width, slab, length), stone);
+    const center = this.mesh.sourceCenter.clone().multiplyScalar(SPONZA_SCALE);
+    const scale = this.mesh.sourceScale * SPONZA_SCALE;
+    const sponza = new Model();
+    sponza.primitiveType = PrimitiveType.MESH;
+    sponza.transform.position = center;
+    sponza.transform.scaleScalar = scale;
+    //the albedo is per triangle
+    sponza.color = new Vector3(1, 1, 1);
+    sponza.pickable = false;
+    this.staticModels.push(sponza);
 
-    for(let floor = 0; floor < floorCount; floor++){
-      const y = floor * floorHeight;
-      //the outer walls
-      this.addBox(new Vector3(width / 2, y + floorHeight / 2, 0), new Vector3(wall, floorHeight, length), stone);
-      this.addBox(new Vector3(-width / 2, y + floorHeight / 2, 0), new Vector3(wall, floorHeight, length), stone);
-      this.addBox(new Vector3(0, y + floorHeight / 2, length / 2), new Vector3(width, floorHeight, wall), stone);
-      this.addBox(new Vector3(0, y + floorHeight / 2, -length / 2), new Vector3(width, floorHeight, wall), stone);
-      //the floor above, or the roof: a ring around the atrium. The long sides over the full length, the short sides between them
-      this.addBox(new Vector3(width / 2 - galleryDepth / 2, y + floorHeight, 0), new Vector3(galleryDepth, slab, length), stone);
-      this.addBox(new Vector3(-width / 2 + galleryDepth / 2, y + floorHeight, 0), new Vector3(galleryDepth, slab, length), stone);
-      this.addBox(new Vector3(0, y + floorHeight, length / 2 - galleryDepth / 2), new Vector3(width - 2 * galleryDepth, slab, galleryDepth), stone);
-      this.addBox(new Vector3(0, y + floorHeight, -length / 2 + galleryDepth / 2), new Vector3(width - 2 * galleryDepth, slab, galleryDepth), stone);
-      //the floor above or the roof of the inner building, through the block. The roof has the hole of the Cornell box
-      if(floor == floorCount - 1){
-        const {holeX, holeZ, holeHalf} = Scene.cornellBox;
-        this.addSlabWithHole(-innerX, innerX, -innerZ, innerZ, y + floorHeight, slab,
-          holeX - holeHalf, holeX + holeHalf, holeZ - holeHalf, holeZ + holeHalf, stone);
-      }
-      else{
-        this.addBox(new Vector3(0, y + floorHeight, 0), new Vector3(2 * innerX, slab, 2 * innerZ), stone);
-      }
-    }
+    //past the farthest corner of its box. That corner has to stay within SKY_RADIUS of rayTraceScene.wgsl (.99 of the
+    //radius), or isSky takes it for the sky
+    const half = this.mesh.halfExtents;
+    const farthest = Math.hypot(Math.abs(center.x) + half.x * scale, Math.abs(center.y) + half.y * scale, Math.abs(center.z) + half.z * scale);
+    this.skyRadius = farthest + .5;
+    //not with the transform: scaleScalar has no getter, its NaN made isSky true everywhere
+    if(!(this.skyRadius <= this.size)) LogGL.error('scene: the sky radius', this.skyRadius.toFixed(1), 'is larger than the scene size', this.size);
+  }
 
-    //on the grid, except in the open part of the atrium and in the block. Those on the edges of the block stay, half in
-    //its walls like on the outer walls. One pillar over all floors, through the slabs
-    for(let x = -width / 2; x <= width / 2; x += pillarSpacing){
-      for(let z = -length / 2; z <= length / 2; z += pillarSpacing){
-        const ax = Math.abs(x), az = Math.abs(z);
-        const inAtrium = ax < atriumX && az < atriumZ;
-        const inInner = ax <= innerX && az <= innerZ;
-        const inBlock = ax < blockX && az < blockZ;
-        if((!inAtrium || inInner) && !inBlock) this.addPillar(x, z, floorHeight, floorCount);
-      }
-    }
-
-    //a ledge along the edges of the floors and the roof that face the atrium, 1 box per side over its full length. As high
-    //as a pillar base (half the double one at a floor) and a third of its width. It sticks out of the slab edge less than
-    //the bases do, so it ends inside them at the pillars on the edge. On the roof it is centered on the slab like on the
-    //floors, so it stands above the roof and the top bases. The sides touch at the corners, they don't overlap
-    const ledgeHeight = .5, ledge = .2;
-    for(let floor = 1; floor <= floorCount; floor++){
-      const y = floor * floorHeight;
-      //the outer building, on the inner edge of its ring: a concave corner, the z sides between the x sides
-      for(const s of [-1, 1]){
-        this.addBox(new Vector3(s * (atriumX - ledge / 2), y, 0), new Vector3(ledge, ledgeHeight, 2 * atriumZ), stone);
-        this.addBox(new Vector3(0, y, s * (atriumZ - ledge / 2)), new Vector3(2 * (atriumX - ledge), ledgeHeight, ledge), stone);
-      }
-      //the inner building, on the outer edge of its floor: a convex corner, the x sides over the corners
-      for(const s of [-1, 1]){
-        this.addBox(new Vector3(s * (innerX + ledge / 2), y, 0), new Vector3(ledge, ledgeHeight, 2 * (innerZ + ledge)), stone);
-        this.addBox(new Vector3(0, y, s * (innerZ + ledge / 2)), new Vector3(2 * innerX, ledgeHeight, ledge), stone);
-      }
-    }
-
-    //the block, from the ground to the underside of the roof. Not to its top, that z-fights with the roof
-    const height = floorCount * floorHeight;
-    this.addBox(new Vector3(0, height / 2, 0), new Vector3(blockWidth, height - slab, blockLength), stone);
-
-    this.addCornellBox();
-
-    //in the open ring, on either side of the inner building. The ground is at 0.1
+  //on the floor of the courtyard (at about 0), one in the sun and one in the shadow of the wall on the +z side
+  private createDynamicModels(){
     const sphere = new Model();
-    sphere.transform.scaleScalar = 1;
-    sphere.transform.position = new Vector3(-16, 1.1, -1);
+    sphere.transform.scaleScalar = .6;
+    sphere.transform.position = new Vector3(-3, .6, -1.1);
     sphere.color = new Vector3(.9, .1, .1);
     sphere.primitiveType = PrimitiveType.SPHERE;
     this.dynamicModels.push(sphere);
 
-    const blueCylinder = new Model();
-    blueCylinder.transform.scale = new Vector3(.6, 1, .6);
-    blueCylinder.transform.position = new Vector3(16, 1.1, 1);
-    blueCylinder.color = new Vector3(.1, .1, .9);
-    blueCylinder.primitiveType = PrimitiveType.CYLINDER;
-    this.dynamicModels.push(blueCylinder);
-
-    //in the open ring, where the sun reaches the ground: the buildings are 8 m high, so their shadows reach about 6 m to -x
-    //and 4 m to -z (see sunDirection). Next to RANDOM_CUBES_CLEAR_PATH of IrradianceCacheDraw, not on it.
-    //Axis aligned, so they go in the BVH with the building
-    const cubes: [x:number, z:number, halfSize:number, color:Vector3][] = [
-      //front, z 6 to 10 is in the sun
-      [-3, 7.5, .6, new Vector3(1, .45, .05)],
-      [-18.5, 8.5, .7, new Vector3(.95, .85, .1)],
-      //back, z -14 to -10
-      [-6, -12.6, .7, new Vector3(.1, .8, .2)],
-      [5, -12.8, .9, new Vector3(.1, .3, .95)],
-      //right, x 12 to 14
-      [13.2, -3, .6, new Vector3(.9, .1, .7)],
-      [13.2, 4, .7, new Vector3(.1, .8, .85)],
-      //left, x -20 to -18, the shadow of the inner building covers the rest
-      [-18.8, -3.5, .6, new Vector3(.9, .1, .1)],
-      [-19, 3.5, .5, new Vector3(.5, .15, .9)],
-    ];
-    //a mesh with UV charts for the virtual lightmap, on the ground floor under the center of the Cornell
-    //box. Static but not a cube, so it is traced on its own after the BVH
-    const helmet = new Model();
-    helmet.primitiveType = PrimitiveType.MESH;
-    const helmetScale = .8;
-    const helmetHalf = Math.max(this.mesh.halfExtents.x, this.mesh.halfExtents.z) * helmetScale;
-    const helmetX = (Scene.cornellBox.minX + Scene.cornellBox.maxX) / 2;
-    const helmetZ = (Scene.cornellBox.minZ + Scene.cornellBox.maxZ) / 2 + .5;
-    helmet.transform.scaleScalar = helmetScale;
-    helmet.transform.position = new Vector3(helmetX, .1 + this.mesh.halfExtents.y * helmetScale, helmetZ);
-    helmet.color = new Vector3(.8, .8, .8);
-    this.staticModels.push(helmet);
-
-    const placed: [x:number, y:number, z:number, halfSize:number][] = cubes.map(([x, z, halfSize]) => [x, .1 + halfSize, z, halfSize]);
-    //keep the helmet clear, as a cube around it
-    placed.push([helmetX, 0, helmetZ, helmetHalf]);
-    //light bleeding test, in front of and to the right of the start view: plates of .01 x 1 x 1 m on the ground, in the sun.
-    //Red and green .02 m apart, blue 1 m from green. Kept clear of the random cubes, as a cube around them
-    {
-      const plateHalf = .005, plateZ = 8.5, plateY = .1 + .5;
-      const redX = 3.5, greenX = redX + 2 * plateHalf + .02, blueX = greenX + 2 * plateHalf + 1;
-      const plateSize = new Vector3(2 * plateHalf, 1, 1);
-      this.addBox(new Vector3(redX, plateY, plateZ), plateSize, new Vector3(.9, .1, .1));
-      this.addBox(new Vector3(greenX, plateY, plateZ), plateSize, new Vector3(.1, .9, .1));
-      this.addBox(new Vector3(blueX, plateY, plateZ), plateSize, new Vector3(.1, .1, .9));
-      placed.push([(redX + blueX) / 2, plateY, plateZ, Math.max((blueX - redX) / 2 + plateHalf, .5)]);
-    }
-    //keep the Cornell box clear, as a cube around it
-    {
-      const {minX, maxX, minZ, maxZ} = Scene.cornellBox;
-      placed.push([(minX + maxX) / 2, floorHeight + floorHeight / 2, (minZ + maxZ) / 2, Math.max(maxX - minX, maxZ - minZ) / 2]);
-    }
-    const randomCubes = this.createRandomCubes(cameraPath, placed, cubes.length);
-    for(const [x, z, halfSize, color] of cubes) randomCubes.push([x, .1 + halfSize, z, halfSize, color]);
-    for(const [x, y, z, halfSize, color] of randomCubes){
-      const cube = new Model();
-      cube.primitiveType = PrimitiveType.CUBE;
-      cube.transform.position = new Vector3(x, y, z);
-      cube.transform.scaleScalar = halfSize;
-      cube.color = color;
-      this.staticModels.push(cube);
-    }
-
-    this.sky = this.createSky(this.skyRadius);
-  }
-
-  //randomly colored axis aligned cubes, half on the ground and half on the first floor, up to cubeCount with the placedCubeCount
-  //ones. Clear of the walls, the pillars, the block, the placed cubes and the camera path. Seeded, so every run has the
-  //same scene
-  private createRandomCubes(cameraPath:Vector3[], placed:[x:number, y:number, z:number, halfSize:number][], placedCubeCount:number){
-    const {pillarSpacing, width, length, floorHeight, galleryDepth, blockWidth, blockLength} = buildingLayout;
-    const cubeCount = 32;
-    //placed also holds the helmet and the Cornell box
-    const count = cubeCount - placedCubeCount;
-    const cubes: [x:number, y:number, z:number, halfSize:number, color:Vector3][] = [];
-    const atriumX = width / 2 - galleryDepth, atriumZ = length / 2 - galleryDepth;
-    const innerX = blockWidth / 2 + galleryDepth, innerZ = blockLength / 2 + galleryDepth;
-    //mulberry32
-    let seed = 12345;
-    const random = () => {
-      seed = (seed + 0x6D2B79F5) | 0;
-      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-    const distanceToSegment = (p:Vector3, a:Vector3, b:Vector3) => {
-      const ab = b.clone().subtract(a);
-      const t = Math.min(Math.max(Vector3.dot(p.clone().subtract(a), ab) / Math.max(Vector3.dot(ab, ab), 1e-6), 0), 1);
-      return a.clone().add(ab.multiplyScalar(t)).subtract(p).length();
-    };
-
-    const gap = .1;
-    for(let attempt = 0; cubes.length < count && attempt < 10000; attempt++){
-      const floor = cubes.length % 2;
-      const halfSize = .3 + random() * .4;
-      const x = (random() * 2 - 1) * width / 2;
-      const z = (random() * 2 - 1) * length / 2;
-      //on the ground or the first floor, whose tops are at slab / 2 = 0.1 above the floor
-      const y = floor * floorHeight + .1 + halfSize;
-      const ax = Math.abs(x), az = Math.abs(z);
-      const reach = halfSize + gap;
-
-      //inside the outer walls
-      if(ax + reach > width / 2 - .1 || az + reach > length / 2 - .1) continue;
-      //outside the block
-      if(ax - reach < blockWidth / 2 && az - reach < blockLength / 2) continue;
-      //on the first floor: fully on the gallery around the atrium or on the floor of the inner building
-      if(floor == 1){
-        const onGallery = ax - reach > atriumX || az - reach > atriumZ;
-        const onInner = ax + reach < innerX && az + reach < innerZ;
-        if(!onGallery && !onInner) continue;
-      }
-      //clear of the nearest pillar, whose base is .6 wide. The grid starts at the corner of the building
-      const px = Math.round((x + width / 2) / pillarSpacing) * pillarSpacing - width / 2;
-      const pz = Math.round((z + length / 2) / pillarSpacing) * pillarSpacing - length / 2;
-      if(Math.abs(x - px) < .3 + reach && Math.abs(z - pz) < .3 + reach) continue;
-      //clear of the other cubes
-      const overlaps = (ox:number, oy:number, oz:number, oh:number) =>
-        Math.abs(x - ox) < halfSize + oh + .3 && Math.abs(y - oy) < halfSize + oh + .3 && Math.abs(z - oz) < halfSize + oh + .3;
-      if(placed.some(([ox, oy, oz, oh]) => overlaps(ox, oy, oz, oh))) continue;
-      if(cubes.some(([ox, oy, oz, oh]) => overlaps(ox, oy, oz, oh))) continue;
-      //clear of the camera path
-      const center = new Vector3(x, y, z);
-      let nearPath = false;
-      for(let i = 0; i + 1 < cameraPath.length && !nearPath; i++){
-        nearPath = distanceToSegment(center, cameraPath[i], cameraPath[i + 1]) < halfSize * Math.SQRT2 + .8;
-      }
-      if(nearPath) continue;
-
-      //a saturated color of a random hue
-      const hue = random() * 6;
-      const channel = (offset:number) => {
-        const k = (offset + hue) % 6;
-        return 1 - Math.max(Math.min(k, 4 - k, 1), 0);
-      };
-      const saturation = .7 + random() * .25, value = .85 + random() * .1;
-      const color = new Vector3(channel(5), channel(3), channel(1)).multiplyScalar(saturation)
-        .addScalar(1 - saturation).multiplyScalar(value);
-      cubes.push([x, y, z, halfSize, color]);
-    }
-    if(cubes.length < count) LogGL.error('scene: placed', cubes.length, 'of', count, 'random cubes');
-    return cubes;
-  }
-
-  //the Cornell box on the first floor of the inner building, in its south (+z) gallery between the pillars at x 0 and 4.
-  //The block is its back wall, it is open to the atrium. Seen from there the left wall (-x) is red and the right wall (+x)
-  //green. The roof of the inner building is its ceiling, with a hole in the middle that lets in the sun (see createBuilding)
-  private static readonly cornellBox = (() => {
-    const minX = 0, maxX = 4;
-    const minZ = buildingLayout.blockLength / 2, maxZ = minZ + buildingLayout.galleryDepth;
-    return {minX, maxX, minZ, maxZ, holeX: (minX + maxX) / 2, holeZ: (minZ + maxZ) / 2, holeHalf: .6};
-  })();
-
-  private addCornellBox(){
-    const {floorHeight, floorCount} = buildingLayout;
-    const {minX, maxX, minZ, maxZ} = Scene.cornellBox;
-    const white = new Vector3(.8, .8, .8);
-    const red = new Vector3(.75, .08, .06);
-    const green = new Vector3(.12, .6, .1);
-    const slab = .2, wall = .2;
-    //on the first floor, whose top is at slab / 2 above floorHeight, up to the roof, the slab of the last floor
-    const floorTop = floorHeight + slab / 2;
-    const ceiling = floorCount * floorHeight - slab / 2;
-    const wallHeight = ceiling - floorTop;
-    const wallY = (floorTop + ceiling) / 2;
-    const centerZ = (minZ + maxZ) / 2;
-
-    //on the grid lines, between the pillars
-    this.addBox(new Vector3(minX, wallY, centerZ), new Vector3(wall, wallHeight, maxZ - minZ), red);
-    this.addBox(new Vector3(maxX, wallY, centerZ), new Vector3(wall, wallHeight, maxZ - minZ), green);
-    const innerMinX = minX + wall / 2, innerMaxX = maxX - wall / 2;
-    //clear of the bases of the pillars at the back, which reach .3 from the grid
-    const innerMinZ = minZ + .3;
-
-    //a white cube turned like in the classic box, at the back left, and a white sphere at the front right. Static, but the
-    //cube is not axis aligned so both are traced on their own after the BVH
-    const cubeHalf = .55;
-    const cube = new Model();
-    cube.primitiveType = PrimitiveType.CUBE;
-    cube.transform.position = new Vector3(innerMinX + .9, floorTop + cubeHalf, innerMinZ + 1.1);
-    cube.transform.eulerY = 20 * Math.PI / 180;
-    cube.transform.scaleScalar = cubeHalf;
-    cube.color = white.clone();
-    this.staticModels.push(cube);
-
-    const sphereRadius = .5;
-    const sphere = new Model();
-    sphere.primitiveType = PrimitiveType.SPHERE;
-    sphere.transform.position = new Vector3(innerMaxX - .8, floorTop + sphereRadius, maxZ - 1.2);
-    sphere.transform.scaleScalar = sphereRadius;
-    sphere.color = white.clone();
-    this.staticModels.push(sphere);
-  }
-
-  //a horizontal slab from min to max with a rectangular hole (hole min to max), as 4 boxes: the full depth left and right
-  //of the hole, and in front of and behind it
-  private addSlabWithHole(minX:number, maxX:number, minZ:number, maxZ:number, y:number, thickness:number,
-                          holeMinX:number, holeMaxX:number, holeMinZ:number, holeMaxZ:number, color:Vector3){
-    const centerZ = (minZ + maxZ) / 2, holeCenterX = (holeMinX + holeMaxX) / 2, holeWidth = holeMaxX - holeMinX;
-    this.addBox(new Vector3((minX + holeMinX) / 2, y, centerZ), new Vector3(holeMinX - minX, thickness, maxZ - minZ), color);
-    this.addBox(new Vector3((holeMaxX + maxX) / 2, y, centerZ), new Vector3(maxX - holeMaxX, thickness, maxZ - minZ), color);
-    this.addBox(new Vector3(holeCenterX, y, (minZ + holeMinZ) / 2), new Vector3(holeWidth, thickness, holeMinZ - minZ), color);
-    this.addBox(new Vector3(holeCenterX, y, (holeMaxZ + maxZ) / 2), new Vector3(holeWidth, thickness, maxZ - holeMaxZ), color);
-  }
-
-  //a pillar from the ground through all floors: a base at the bottom and the top, a double one at every floor in between
-  //(the slab goes through it), the shaft and 8 ornaments along its edges per floor. The shaft is 1 box over all floors,
-  //the bases hide it where they cross. Fewer BVH leaves than a pillar per floor, and no seam between the floors
-  private addPillar(x:number, z:number, floorHeight:number, floorCount:number){
-    const stone = new Vector3(.8, .78, .72);
-    const ornament = stone;
-    const height = floorHeight * floorCount;
-    this.addBox(new Vector3(x, .25, z), new Vector3(.6, .5, .6), stone);
-    for(let floor = 1; floor < floorCount; floor++){
-      this.addBox(new Vector3(x, floor * floorHeight, z), new Vector3(.6, 1, .6), stone);
-    }
-    this.addBox(new Vector3(x, height - .25, z), new Vector3(.6, .5, .6), stone);
-    this.addBox(new Vector3(x, height / 2, z), new Vector3(.5, height - 1, .5), stone);
-    const ornamentSize = new Vector3(.1, floorHeight - 1.2, .1);
-    const {width, length, blockWidth, blockLength} = buildingLayout;
-    for(const [dx, dz] of [[.1, .25], [-.1, .25], [.1, -.25], [-.1, -.25], [.25, .1], [-.25, .1], [.25, -.1], [-.25, -.1]]){
-      const ox = Math.abs(x + dx), oz = Math.abs(z + dz);
-      //not on the outside of the outer walls, the camera doesn't go there
-      if(ox > width / 2 || oz > length / 2) continue;
-      //not inside the block
-      if(ox < blockWidth / 2 && oz < blockLength / 2) continue;
-      for(let floor = 0; floor < floorCount; floor++){
-        this.addBox(new Vector3(x + dx, (floor + .5) * floorHeight, z + dz), ornamentSize, ornament);
-      }
-    }
-  }
-
-  //a static axis aligned cube, size is the full size
-  private addBox(center:Vector3, size:Vector3, color:Vector3){
-    const model = new Model();
-    model.primitiveType = PrimitiveType.CUBE;
-    model.transform.position = center;
-    //the ray traced and drawn cube is 2 wide
-    model.transform.scale = size.clone().multiplyScalar(.5);
-    model.color = color;
-    this.staticModels.push(model);
+    const cylinder = new Model();
+    cylinder.transform.scale = new Vector3(.4, 1, .4);
+    cylinder.transform.position = new Vector3(3, 1, .3);
+    cylinder.color = new Vector3(.1, .1, .9);
+    cylinder.primitiveType = PrimitiveType.CYLINDER;
+    this.dynamicModels.push(cylinder);
   }
 
   //the sky sphere encloses the scene, so every ray hits something. See isSky in rayTraceScene.wgsl

@@ -51,12 +51,13 @@ fn vs_main(@builtin(vertex_index) vertexIndex : u32, @builtin(instance_index) in
 @fragment
 fn fs_main(input: VertexOutput) -> FragmentOutput {
 	var output: FragmentOutput;
-	//drawn with back face culling. The normal is still put on the side the camera is on, like traceMesh:
-	//from the geometric normal, the smooth one can face away near the silhouette
+	//drawn without face culling, like traceMesh hits both sides: Sponza has surfaces of a single side. The normal is put
+	//on the side the camera is on, like traceMesh: from the geometric normal, the smooth one can face away near the
+	//silhouette
 	let t = getMeshTriangle(input.triangle);
 	let geometric = rotateQuaternion(sceneBuffer[input.modelIndex].quaternion, cross(t.v1 - t.v0, t.v2 - t.v0));
 	let n = normalize(input.normal) * select(1., -1., dot(geometric, input.world - uniforms.cameraPosition) > 0.);
-	output.color = vec4(sceneBuffer[input.modelIndex].color, 1.);
+	output.color = vec4(sceneBuffer[input.modelIndex].color * getMeshTriangleColor(input.triangle), 1.);
 	//the distance along the camera ray, like the analytic hits of forward.wgsl
 	output.normalDepth = packNormalDepth(n, distance(input.world, uniforms.cameraPosition));
 	output.modelTriangle = packModelTriangle(input.modelIndex, input.triangle);

@@ -21,6 +21,7 @@ A triangle mesh with lightmap UVs, for the ray tracer of rayTraceScene.wgsl and 
 -a chart has its own scale, from its area in m and in UV: an unwrap where the islands have a different texel density
  still gets the same texels per m everywhere. Every vertex of a triangle gets its position in the chart in local units,
  so the shader only needs the barycentrics: chart coordinate = uv * scale - the corner of the chart
+-every triangle has an albedo, so a mesh of many materials can be one model (see getMeshTriangleColor)
 meshBuffer, in vec4s: a header (node offset, triangle offset, chart offset, triangle count), the BVH nodes (2 each:
 min + left child or first triangle, max + triangle count, 0 for an inner node), the triangles in BVH order (see
 getMeshTriangle) and the chart sizes
@@ -30,6 +31,10 @@ export default class LightmapMesh {
   public readonly chartCount: number;
   //half the size of the mesh in the -1 to 1 cube, the largest is 1
   public readonly halfExtents = new Vector3();
+  //where the -1 to 1 cube is in the units of the positions it was made with: its center, and the half size of its
+  //largest axis. A model at sourceCenter * s with scale sourceScale * s puts the mesh where it was, s times as large
+  public readonly sourceCenter = new Vector3();
+  public sourceScale = 1;
   public readonly data: ArrayBuffer;
   public bvhDepth = 0;
 
@@ -39,6 +44,8 @@ export default class LightmapMesh {
   private indices: Uint32Array;
   //per triangle
   private charts: Uint32Array;
+  //per triangle, the albedo as rgba8 unorm (r in the low byte), multiplied with the color of the model
+  private colors: Uint32Array | null;
   //per triangle corner, in local units
   private chartCoords: Float32Array;
   private chartSizes: Float32Array;
@@ -49,12 +56,14 @@ export default class LightmapMesh {
   private nodeCount: number[] = [];
   private order: Uint32Array;
 
-  constructor(positions: Float32Array, normals: Float32Array, uvs: Float32Array, indices: Uint32Array) {
+  //colors: per triangle, see packColor. White when null
+  constructor(positions: Float32Array, normals: Float32Array, uvs: Float32Array, indices: Uint32Array, colors: Uint32Array | null = null) {
     this.positions = this.normalize(positions);
     this.normals = normals;
     this.uvs = uvs;
     this.indices = indices;
     this.triangleCount = indices.length / 3;
+    this.colors = colors;
 
     this.charts = new Uint32Array(this.triangleCount);
     this.chartCount = this.createCharts();
@@ -66,8 +75,15 @@ export default class LightmapMesh {
     this.buildBVH();
     this.data = this.pack();
 
+    if(colors && colors.length != this.triangleCount) throw new Error('LightmapMesh: a color per triangle is needed');
     if(LogGL.ENABLED) LogGL.log('LightmapMesh: triangles', this.triangleCount, 'charts', this.chartCount, 'BVH nodes', this.nodeCount.length, 'depth', this.bvhDepth);
     if(this.bvhDepth - 1 > MESH_STACK_SIZE) LogGL.error('LightmapMesh: the BVH is deeper than the traversal stack of traceMesh');
+  }
+
+  //rgb in 0 to 1 as a color of the constructor, see getMeshTriangleColor in rayTraceScene.wgsl
+  public static packColor(r: number, g: number, b: number): number {
+    const byte = (v: number) => Math.round(Math.min(Math.max(v, 0), 1) * 255);
+    return (byte(r) | (byte(g) << 8) | (byte(b) << 16) | (255 << 24)) >>> 0;
   }
 
   //from the export of UnitySystem: aPos, aNormal and aUV0 of the first mesh
@@ -91,6 +107,8 @@ export default class LightmapMesh {
     }
     const half = [0, 1, 2].map(a => (max[a] - min[a]) / 2);
     const scale = 1 / Math.max(...half);
+    this.sourceCenter.setValues((min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2);
+    this.sourceScale = Math.max(...half);
     const result = new Float32Array(positions.length);
     for(let i = 0; i < positions.length; i++){
       result[i] = (positions[i] - (min[i % 3] + max[i % 3]) / 2) * scale;
@@ -215,11 +233,25 @@ export default class LightmapMesh {
         centroid[t * 3 + a] = (boxMin[t * 3 + a] + boxMax[t * 3 + a]) / 2;
       }
     }
-    const surfaceArea = (min: number[], max: number[]) => {
-      const x = max[0] - min[0], y = max[1] - min[1], z = max[2] - min[2];
+    const order = this.order;
+    //the bins of one axis, and the boxes of the sides of the splits between them: min xyz and max xyz each
+    const binCount = new Uint32Array(BIN_COUNT);
+    const binBox = new Float64Array(BIN_COUNT * 6);
+    const leftCost = new Float64Array(BIN_COUNT - 1);
+    const side = new Float64Array(6);
+    const resetBox = (box: Float64Array, o: number) => {
+      box[o] = box[o + 1] = box[o + 2] = Infinity;
+      box[o + 3] = box[o + 4] = box[o + 5] = -Infinity;
+    };
+    //the bin into the side, returns the surface area of the side
+    const growSide = (b: number) => {
+      for(let k = 0; k < 3; k++){
+        side[k] = Math.min(side[k], binBox[b * 6 + k]);
+        side[k + 3] = Math.max(side[k + 3], binBox[b * 6 + k + 3]);
+      }
+      const x = side[3] - side[0], y = side[4] - side[1], z = side[5] - side[2];
       return x * y + y * z + z * x;
     };
-    const order = this.order;
 
     const addNode = () => {
       this.nodeMin.push(0, 0, 0);
@@ -261,33 +293,31 @@ export default class LightmapMesh {
       for(let a = 0; a < 3; a++){
         const extent = cMax[a] - cMin[a];
         if(extent <= 0) continue;
-        const binCount = new Uint32Array(BIN_COUNT);
-        const binMin = Array.from({length: BIN_COUNT}, () => [Infinity, Infinity, Infinity]);
-        const binMax = Array.from({length: BIN_COUNT}, () => [-Infinity, -Infinity, -Infinity]);
+        binCount.fill(0);
+        for(let b = 0; b < BIN_COUNT; b++) resetBox(binBox, b * 6);
         for(let i = start; i < end; i++){
           const t = order[i];
           const b = Math.min(Math.floor((centroid[t * 3 + a] - cMin[a]) / extent * BIN_COUNT), BIN_COUNT - 1);
           binCount[b]++;
           for(let k = 0; k < 3; k++){
-            binMin[b][k] = Math.min(binMin[b][k], boxMin[t * 3 + k]);
-            binMax[b][k] = Math.max(binMax[b][k], boxMax[t * 3 + k]);
+            binBox[b * 6 + k] = Math.min(binBox[b * 6 + k], boxMin[t * 3 + k]);
+            binBox[b * 6 + k + 3] = Math.max(binBox[b * 6 + k + 3], boxMax[t * 3 + k]);
           }
         }
         //the cost of the left side of every split from the left, then add the right side from the right
-        const leftCost = new Float64Array(BIN_COUNT - 1);
-        let accMin = [Infinity, Infinity, Infinity], accMax = [-Infinity, -Infinity, -Infinity], accCount = 0;
+        resetBox(side, 0);
+        let accCount = 0;
         for(let s = 0; s < BIN_COUNT - 1; s++){
           accCount += binCount[s];
-          accMin = accMin.map((v, k) => Math.min(v, binMin[s][k]));
-          accMax = accMax.map((v, k) => Math.max(v, binMax[s][k]));
-          leftCost[s] = accCount ? accCount * surfaceArea(accMin, accMax) : 0;
+          const area = growSide(s);
+          leftCost[s] = accCount ? accCount * area : 0;
         }
-        accMin = [Infinity, Infinity, Infinity]; accMax = [-Infinity, -Infinity, -Infinity]; accCount = 0;
+        resetBox(side, 0);
+        accCount = 0;
         for(let s = BIN_COUNT - 1; s > 0; s--){
           accCount += binCount[s];
-          accMin = accMin.map((v, k) => Math.min(v, binMin[s][k]));
-          accMax = accMax.map((v, k) => Math.max(v, binMax[s][k]));
-          const cost = leftCost[s - 1] + (accCount ? accCount * surfaceArea(accMin, accMax) : 0);
+          const area = growSide(s);
+          const cost = leftCost[s - 1] + (accCount ? accCount * area : 0);
           if(cost < bestCost){
             bestCost = cost;
             bestAxis = a;
@@ -364,6 +394,7 @@ export default class LightmapMesh {
       f.set(this.chartCoords.subarray(t * 6, t * 6 + 4), o + 12);
       f.set(this.chartCoords.subarray(t * 6 + 4, t * 6 + 6), o + 16);
       u[o + 18] = normal(2);
+      u[o + 19] = this.colors ? this.colors[t] : 0xffffffff;
     }
 
     for(let c = 0; c < this.chartCount; c++){

@@ -27,9 +27,9 @@ fn loadNormalDepth(normalDepthTexture: texture_2d<u32>, coord: vec2<u32>) -> vec
 	return unpackNormalDepth(textureLoad(normalDepthTexture, coord, 0).xy);
 }
 
-//the model target of the gBuffer is r32uint: the index in sceneBuffer in the high 16 bits, the triangle of a mesh in the low
-//16 (0 for the analytic primitives). Scene.init checks that both fit
-const GBUFFER_TRIANGLE_BITS = 16u;
+//the model target of the gBuffer is r32uint: the index in sceneBuffer in the high 14 bits, the triangle of a mesh in the low
+//18 (0 for the analytic primitives), Sponza has about 230k. Scene.init checks that both fit
+const GBUFFER_TRIANGLE_BITS = 18u;
 
 fn packModelTriangle(modelIndex: u32, triangle: u32) -> u32 {
 	return (modelIndex << GBUFFER_TRIANGLE_BITS) | triangle;

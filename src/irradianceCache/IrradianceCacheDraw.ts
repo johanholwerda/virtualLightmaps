@@ -43,31 +43,6 @@ enum DrawMode {
   GROUND_TRUTH,
 }
 
-//the random cubes of the scene stay clear of this path (see Scene.createRandomCubes). It is the camera path of the
-//performance test of the original example, kept so the scene is the same. It starts at the start view and ends at an
-//overview, the pillars stand every 4 m and the path crosses their rows halfway between two. See Scene.createBuilding
-const RANDOM_CUBES_CLEAR_PATH: Vector3[] = [
-  //once around the inner building in the middle of the atrium, it hides what was seen before
-  new Vector3(2, 1.5, 12),
-  new Vector3(-8, 1.6, 10),
-  new Vector3(-16, 1.6, 6),
-  new Vector3(-14, 1.6, -10),
-  new Vector3(8, 1.6, -10),
-  new Vector3(16, 1.6, -6),
-  new Vector3(14, 1.6, 10),
-  //into the gallery of the inner building, between the pillars at x 4 and 8, and along its front
-  new Vector3(6, 1.8, 8),
-  new Vector3(6, 1.8, 4),
-  new Vector3(-10, 1.8, 4),
-  //up through the open ring to the left side of the first floor of the outer building
-  new Vector3(-16, 3.2, 4),
-  new Vector3(-22, 5.8, 0),
-  new Vector3(-22, 5.8, -12),
-  //out over the atrium to the overview
-  new Vector3(-12, 7, -12),
-  new Vector3(-14, 13, -18),
-];
-
 export default class IrradianceCacheDraw {
   private renderer: Renderer;
   private camera: FlyCamera;
@@ -99,9 +74,9 @@ export default class IrradianceCacheDraw {
 
     this.scene = new Scene(this.renderer, preloader);
 
-    //looking at the building from the front
+    //at the east end of the courtyard of Sponza, looking down its length to the west (see Scene.createSponza)
     this.camera = new FlyCamera(this.renderer, { fov: 1, nearPlane: 0.1, farPlane: 100 });
-    this.camera.lookAt(new Vector3(2, 1.5, 12), new Vector3(2, 1.6, 0));
+    this.camera.lookAt(new Vector3(10, 1.7, -.4), new Vector3(-8, 3.5, -.4));
     this.camera.setTranslateSpeed(0.2);
     //a full stop soon after the input, so groundTruth starts accumulating
     this.camera.stopDuration = .5;
@@ -155,9 +130,9 @@ export default class IrradianceCacheDraw {
     const drawModeNames = ['octreeSplat', 'octreeResolve', 'octreeRayMarch', 'octreeDebug', 'spatialHash', 'virtualLightmap', 'reprojectAndFill', 'temporalAccumulation', 'temporalAccumulateHalfRes', 'albedo', 'normal', 'modelID', 'triangleIndex', 'groundTruth'];
     this.drawMode = paramGroup.addParamSelect('drawMode', DrawMode.VIRTUAL_LIGHTMAP, drawModeNames);
     //one exposure for all the draw modes, the lighting is HDR
-    paramGroup.addParamFloat('exposure', .7, 0, 1, { materials: paramGroupMaterials });
+    paramGroup.addParamFloat('exposure', 1, 0, 2, { materials: paramGroupMaterials });
     this.taa.init(paramGroup);
-    this.scene.init(RANDOM_CUBES_CLEAR_PATH);
+    this.scene.init();
     const cachedPathMaterials = [
       this.sceneRendererForward.material,
       this.indirectLightingOctree.updateShader,

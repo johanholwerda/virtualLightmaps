@@ -7,7 +7,7 @@ struct Model {
 	//sphere = 0
 	//cube = 1
 	//cylinder = 2
-	//mesh = 6, the triangles of meshBuffer
+	//mesh = 3, the triangles of meshBuffer
 	primitiveType : f32,
 	//the lengths of the axes of worldMatrix, see Scene.writeModel
 	scale : vec3<f32>,
@@ -39,7 +39,7 @@ const BVH_LEAF = 0x80000000u;
 const BVH_STACK_INDEX_MASK = 0xffffu;
 //the sky sphere is the last model and encloses the scene, so every ray hits something.
 //Points beyond this fraction of its radius are on the sky. The farthest corner of the building is .5 m inside the sky,
-//about .984 of its radius (see Scene.skyRadius): at .95 the far corners of the building counted as sky
+//about .98 of its radius (see Scene.createSponza): at .95 the far corners of the old building counted as sky
 const SKY_RADIUS = .99;
 
 //true: traceRay keeps the model of its last hit in hitModelIndex, for a cache that is keyed on the model: see getCachedLighting
@@ -77,7 +77,7 @@ fn getMeshTriangleOffset(triangle: u32) -> u32 {
 	return bitcast<u32>(meshBuffer[0].y) + triangle * MESH_TRIANGLE_SIZE;
 }
 
-//a triangle: v0 + chart, v1 + n0, v2 + n1, c0 + c1, c2 + n2. The normals octahedral, see LightmapMesh.packNormal
+//a triangle: v0 + chart, v1 + n0, v2 + n1, c0 + c1, c2 + n2 + albedo. The normals octahedral, see LightmapMesh.packNormal
 fn getMeshTriangle(triangle: u32) -> MeshTriangle {
 	let o = getMeshTriangleOffset(triangle);
 	let a = meshBuffer[o];
@@ -108,6 +108,11 @@ fn getMeshVertex(triangle: u32, corner: u32) -> vec4<f32> {
 	//the normal of v0 is next to v1, of v1 next to v2
 	let normal = select(meshBuffer[o + corner + 1u].w, meshBuffer[o + 4u].z, corner == 2u);
 	return vec4(meshBuffer[o + corner].xyz, normal);
+}
+
+//the albedo of a triangle, rgba8 unorm (see LightmapMesh.packColor). Times the color of the model
+fn getMeshTriangleColor(triangle: u32) -> vec3<f32> {
+	return unpack4x8unorm(bitcast<u32>(meshBuffer[getMeshTriangleOffset(triangle) + 4u].w)).rgb;
 }
 
 //the size of a chart in local units
@@ -393,6 +398,10 @@ fn intersectModel(ro: vec3<f32>, rd: vec3<f32>, modelIndex: u32, result: ptr<fun
 	if (hit.w < (*result).distance) {
 		(*result).normal = normalize(rotateQuaternion(sceneBuffer[modelIndex].quaternion, hit.xyz));
 		(*result).color = sceneBuffer[modelIndex].color;
+		//traceMesh set meshHitTriangle, for the other primitives it is from an earlier mesh
+		if(u32(sceneBuffer[modelIndex].primitiveType) == PRIMITIVE_MESH){
+			(*result).color *= getMeshTriangleColor(meshHitTriangle);
+		}
 		(*result).distance = hit.w;
 		if(TRACK_HIT_MODEL){
 			hitModelIndex = modelIndex;
