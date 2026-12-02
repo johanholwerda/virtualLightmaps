@@ -56,12 +56,16 @@ struct VertexOutput {
 
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
 @group(0) @binding(1) var<storage, read> tileBuffer : array<u32>;
+//with DIRECTIONAL_LIGHTMAP: per texel the gradient of its light, see gradientBuffer in updateVirtualLightmap.wgsl
+@group(0) @binding(2) var<storage, read> gradientBuffer : array<u32>;
 @group(0) @binding(3) var<storage, read> lightingBuffer : array<vec2<u32>>;
 @group(0) @binding(4) var normalDepthTexture: texture_2d<u32>;
 //alpha 0 is the sky
 @group(0) @binding(5) var albedoTexture: texture_2d<f32>;
 @group(0) @binding(6) var modelTexture: texture_2d<u32>;
 @group(0) @binding(7) var<storage, read> sceneBuffer : array<Model>;
+//the normal with the normal maps, that getRelighting lights the pixel with. See includes/gBuffer.wgsl
+@group(0) @binding(8) var shadingNormalTexture: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read> bvhBuffer : array<BVHNode>;
 //the args of the trace pass, see traceArgs in updateVirtualLightmap.wgsl. Only for showTraceSamplesMax
 @group(0) @binding(13) var<storage, read> traceArgs : array<u32, 8>;
@@ -103,6 +107,17 @@ Returns the lighting times the path count, and the path count: the paths of the 
  */
 const GATHER_COUNT_MAX = .25;
 
+/*
+lighting: rgb and a path count w, the rgb either times w (gather, combine) or not (getLighting). gradient: with
+DIRECTIONAL_LIGHTMAP the gradient of the light (see gradientBuffer in updateVirtualLightmap.wgsl), not over its
+luminance, and times w like the rgb: so the texels and the levels blend it like the rgb, and dividing it by the
+luminance of the rgb at the end is the gradient of the blend. 0 without DIRECTIONAL_LIGHTMAP
+ */
+struct Lighting {
+	lighting : vec4<f32>,
+	gradient : vec3<f32>,
+}
+
 //the lighting of a texel, at its place in its tile. No lighting and no paths when the tile doesn't exist
 fn loadTexel(tileIndex: u32, tileTexel: vec2<u32>) -> vec4<f32> {
 	if(tileIndex == TILE_NONE){
@@ -111,7 +126,15 @@ fn loadTexel(tileIndex: u32, tileTexel: vec2<u32>) -> vec4<f32> {
 	return unpackLighting(lightingBuffer[(tileIndex * TILE_SIZE + tileTexel.y) * TILE_SIZE + tileTexel.x]);
 }
 
-fn gather(surface: Surface, level: u32) -> vec4<f32> {
+//the gradient of the light of a texel, times the luminance of lighting: its lighting of loadTexel
+fn loadGradient(tileIndex: u32, tileTexel: vec2<u32>, lighting: vec4<f32>) -> vec3<f32> {
+	if(tileIndex == TILE_NONE || lighting.a == 0.){
+		return vec3(0.);
+	}
+	return unpackGradient(gradientBuffer[(tileIndex * TILE_SIZE + tileTexel.y) * TILE_SIZE + tileTexel.x]) * getLuminance(lighting.rgb);
+}
+
+fn gather(surface: Surface, level: u32) -> Lighting {
 	let q = surface.position / getTexelSize(level) - .5;
 	let base = vec2<i32>(floor(q));
 	let f = fract(q);
@@ -151,11 +174,16 @@ fn gather(surface: Surface, level: u32) -> vec4<f32> {
 	let weights = bilinear * min(counts, vec4(uniforms.accumulationMax * GATHER_COUNT_MAX));
 	let weight = weights.x + weights.y + weights.z + weights.w;
 	if(weight == 0.){
-		return vec4(0.);
+		return Lighting(vec4(0.), vec3(0.));
 	}
 	let count = dot(bilinear, counts);
 	let sum = l00.rgb * weights.x + l10.rgb * weights.y + l01.rgb * weights.z + l11.rgb * weights.w;
-	return vec4(sum / weight * count, count);
+	var gradient = vec3(0.);
+	if(DIRECTIONAL_LIGHTMAP){
+		gradient = loadGradient(i00, p0, l00) * weights.x + loadGradient(i10, vec2(p1.x, p0.y), l10) * weights.y
+			+ loadGradient(i01, vec2(p0.x, p1.y), l01) * weights.z + loadGradient(i11, p1, l11) * weights.w;
+	}
+	return Lighting(vec4(sum / weight * count, count), gradient / weight * count);
 }
 
 //the paths of a level at which the coarser level no longer counts, in ancestorWeights: see combine
@@ -173,37 +201,49 @@ fn getPriorEnd() -> f32 {
 //the lighting of a level, leaning on the smoother coarser level while it has few samples, like combine of resolveSpatialHash.wgsl.
 //The weight of the coarser level fades out towards getPriorEnd paths: a level that holds that many is not noisy, the coarser
 //one would only blur it. Alpha 0 when neither has lighting
-fn combine(fine: vec4<f32>, coarse: vec4<f32>) -> vec4<f32> {
+fn combine(fine: Lighting, coarse: Lighting) -> Lighting {
 	let priorEnd = getPriorEnd();
-	if(fine.w >= priorEnd || coarse.w == 0.){
+	let f = fine.lighting;
+	let c = coarse.lighting;
+	if(f.w >= priorEnd || c.w == 0.){
 		return fine;
 	}
-	let priorWeight = min(coarse.w, uniforms.ancestorWeight) * (1. - fine.w / priorEnd);
-	return vec4(fine.xyz + coarse.xyz / coarse.w * priorWeight, fine.w + priorWeight);
+	let priorWeight = min(c.w, uniforms.ancestorWeight) * (1. - f.w / priorEnd);
+	return Lighting(vec4(f.xyz + c.xyz / c.w * priorWeight, f.w + priorWeight), fine.gradient + coarse.gradient / c.w * priorWeight);
+}
+
+//the lighting of gather or combine without the path count in the rgb and in the gradient
+fn normalizeLighting(l: Lighting) -> Lighting {
+	if(l.lighting.w == 0.){
+		return Lighting(vec4(0.), vec3(0.));
+	}
+	return Lighting(vec4(l.lighting.xyz / l.lighting.w, l.lighting.w), l.gradient / l.lighting.w);
 }
 
 //between the 2 levels around the level of the pixel, so there is no seam where the level changes
-fn getLighting(surface: Surface, levelF: f32) -> vec4<f32> {
+fn getLighting(surface: Surface, levelF: f32) -> Lighting {
 	let level = u32(levelF);
 	let l0 = gather(surface, level);
 	let l1 = gather(surface, level + 1u);
-	let c0 = combine(l0, l1);
+	let c0 = normalizeLighting(combine(l0, l1));
 	//the third level is only the prior of the second: not looked up where that needs none, which is most pixels once
 	//the lighting has converged
 	var c1 = l1;
-	if(l1.w < getPriorEnd()){
+	if(l1.lighting.w < getPriorEnd()){
 		c1 = combine(l1, gather(surface, level + 2u));
 	}
+	c1 = normalizeLighting(c1);
 	let t = fract(levelF);
-	let lighting0 = select(vec3(0.), c0.xyz / c0.w, c0.w > 0.);
-	let lighting1 = select(vec3(0.), c1.xyz / c1.w, c1.w > 0.);
+	let count = max(c0.lighting.w, c1.lighting.w);
 	//a level without lighting doesn't fade to black
-	let w0 = select(0., 1. - t, c0.w > 0.);
-	let w1 = select(0., t, c1.w > 0.);
+	let w0 = select(0., 1. - t, c0.lighting.w > 0.);
+	let w1 = select(0., t, c1.lighting.w > 0.);
 	if(w0 + w1 == 0.){
-		return vec4(select(lighting1, lighting0, c0.w > 0.), max(c0.w, c1.w));
+		let has0 = c0.lighting.w > 0.;
+		return Lighting(vec4(select(c1.lighting.xyz, c0.lighting.xyz, has0), count), select(c1.gradient, c0.gradient, has0));
 	}
-	return vec4((lighting0 * w0 + lighting1 * w1) / (w0 + w1), max(c0.w, c1.w));
+	let w = 1. / (w0 + w1);
+	return Lighting(vec4((c0.lighting.xyz * w0 + c1.lighting.xyz * w1) * w, count), (c0.gradient * w0 + c1.gradient * w1) * w);
 }
 
 /*
@@ -213,20 +253,35 @@ without it the noise shows where the levels differ (at the edge of a shadow). A 
 the resolve is about 1.5 times faster.
 noise: 0 to 1, different per pixel and per frame
  */
-fn getLightingStochastic(surface: Surface, levelF: f32, noise: f32) -> vec4<f32> {
+fn getLightingStochastic(surface: Surface, levelF: f32, noise: f32) -> Lighting {
 	let levelBase = u32(levelF);
 	let coarser = noise < fract(levelF);
 	let level = levelBase + select(0u, 1u, coarser);
 	var c = gather(surface, level);
 	//the level above it is only its prior, like the third level in getLighting
-	if(c.w < getPriorEnd()){
+	if(c.lighting.w < getPriorEnd()){
 		c = combine(c, gather(surface, level + 1u));
 	}
 	//a level without lighting doesn't show as a hole when the other one has it. The finer one already had the coarser as its prior
-	if(c.w == 0. && coarser){
+	if(c.lighting.w == 0. && coarser){
 		c = gather(surface, levelBase);
 	}
-	return vec4(select(vec3(0.), c.xyz / c.w, c.w > 0.), c.w);
+	return normalizeLighting(c);
+}
+
+/*
+with DIRECTIONAL_LIGHTMAP: the lighting of a texel is for the smooth normal n of its surface, this is what it is for the
+shading normal ns, as a factor. 1 where they are the same.
+g: the gradient of the light of the texel over its luminance, see gradientBuffer in updateVirtualLightmap.wgsl. The
+change to first order: ns tilts from n by its part along the surface. So the normal maps get the light of every side
+per pixel, also where the texels are larger than their bumps: direct sun light, and bounce light that comes more from
+1 side. Not light from 2 opposite sides, see gradientBuffer.
+Not the cosine of ns to the sun itself, which would be exact for the sun alone: the lighting of a texel is all of its
+light, and splitting it into a sun and the rest made pillars that get the sky from above and a sunlit floor from below
+take a sun from the wrong side, the joints of their stones dark instead of light
+ */
+fn getRelighting(n: vec3<f32>, ns: vec3<f32>, g: vec3<f32>) -> f32 {
+	return max(1. + dot(ns - n * dot(ns, n), g), 0.);
 }
 
 //interleaved gradient noise, moved every frame: a repeat of 64 frames
@@ -333,14 +388,21 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	if(uniforms.showFeedTiles > .5){
 		return vec4(getFeedColor(surface, albedo.xyz), 1.);
 	}
-	var lighting: vec4<f32>;
+	var texelLighting: Lighting;
 	if(uniforms.stochasticLevel > .5){
-		lighting = getLightingStochastic(surface, levelF, getNoise(coord));
+		texelLighting = getLightingStochastic(surface, levelF, getNoise(coord));
 	}else{
-		lighting = getLighting(surface, levelF);
+		texelLighting = getLighting(surface, levelF);
 	}
+	let lighting = texelLighting.lighting;
 	//no texel yet, only the case for a few frames after a reset or a disocclusion: the albedo with a dim light, like resolveSpatialHash.wgsl
-	let l = select(vec3(.5), lighting.xyz, lighting.w > 0.);
+	var l = select(vec3(.5), lighting.xyz, lighting.w > 0.);
+	if(DIRECTIONAL_LIGHTMAP && lighting.w > 0.){
+		let luminance = getLuminance(lighting.xyz);
+		if(luminance > 0.){
+			l *= getRelighting(normalDepth.xyz, loadShadingNormal(shadingNormalTexture, coord), texelLighting.gradient / luminance);
+		}
+	}
 	//the lighting has no albedo, see getLighting in pathTrace.wgsl
 	var c = toneMap(albedo.xyz * l * uniforms.exposure);
 	if(uniforms.showHoles > .5 && lighting.w == 0.){

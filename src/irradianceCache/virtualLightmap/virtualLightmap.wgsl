@@ -7,6 +7,11 @@ override LIGHTMAP_SIZE: u32;
 override TILE_COUNT: u32;
 //texels along the side of a tile
 override TILE_SIZE: u32;
+//true: a texel also holds how its light changes with the normal (gradientBuffer of updateVirtualLightmap.wgsl), the
+//paths of a cell start around the smooth normal, and the resolve lights every pixel with its shading normal from that,
+//see getRelighting in resolveVirtualLightmap.wgsl. False: the paths start around the shading normal, so the normal maps
+//only show as far as the texels resolve them
+override DIRECTIONAL_LIGHTMAP: bool = true;
 
 //no tile: not found, or the probe sequence is full of tiles that are in use
 const TILE_NONE = 0xFFFFFFFFu;
@@ -169,4 +174,36 @@ fn unpackLighting(v: vec2<u32>) -> vec4<f32> {
 
 fn packLighting(l: vec4<f32>) -> vec2<u32> {
 	return vec2(pack2x16float(l.rg), pack2x16float(l.ba));
+}
+
+//what the gradient of the light of a texel is relative to, see gradientBuffer in updateVirtualLightmap.wgsl
+fn getLuminance(c: vec3<f32>) -> f32 {
+	return dot(c, vec3(.2126, .7152, .0722));
+}
+
+//the least cosine to the normal that getLightGradient divides by. The paths start cosine weighted, so a path near the
+//horizon counts 1 / its cosine in the gradient: without a floor that has no finite variance. Also what keeps the
+//gradient within the range of packGradient
+const GRADIENT_COSINE_MIN = .2;
+
+//the gradient (see gradientBuffer in updateVirtualLightmap.wgsl) of light of luminance 1 from direction w, at a
+//surface with normal n: the part of w along the surface, over the cosine
+fn getLightGradient(n: vec3<f32>, w: vec3<f32>) -> vec3<f32> {
+	let c = dot(n, w);
+	return (w - n * c) / max(c, GRADIENT_COSINE_MIN);
+}
+
+//the gradient of a texel over its luminance (see gradientBuffer in updateVirtualLightmap.wgsl): the mean of the ones of
+//getLightGradient, so at most 1 / GRADIENT_COSINE_MIN long. x and y in 11 bits, z in 10, as signed steps so 0 is exact
+fn packGradient(g: vec3<f32>) -> u32 {
+	var c = g * GRADIENT_COSINE_MIN;
+	let length2 = dot(c, c);
+	c = select(c, c * inverseSqrt(length2), length2 > 1.);
+	let q = vec3<u32>(round(c * vec3(1023., 1023., 511.)) + vec3(1023., 1023., 511.));
+	return q.x | (q.y << 11u) | (q.z << 22u);
+}
+
+fn unpackGradient(v: u32) -> vec3<f32> {
+	let q = vec3(f32(v & 0x7FFu), f32((v >> 11u) & 0x7FFu), f32(v >> 22u));
+	return (q - vec3(1023., 1023., 511.)) / (vec3(1023., 1023., 511.) * GRADIENT_COSINE_MIN);
 }

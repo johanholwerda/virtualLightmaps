@@ -25,7 +25,7 @@ import Vector4 from "webGPU-framework/renderer/math/Vector4";
 import r2 from 'webGPU-framework/shaders/r2.wgsl?raw';
 
 //the lightmap sizes of the dropdown, see sizeParam
-const SIZE_OPTIONS = [1024, 1536, 2048, 3072, 4096];
+const SIZE_OPTIONS = [1024, 1536, 2048, 3072, 4096, 6144];
 
 //the settings of the quality dropdown, see qualityParam. Picking one sets these params, which can still be changed one
 //by one after. A lower lightmapSize needs a lower texelsPerPixel, otherwise the lightmap is continuously full
@@ -36,7 +36,7 @@ const QUALITY_SETTINGS: QualitySetting[] = [
   {lightmapSize: 2048, texelsPerPixel: Math.sqrt(1/64), sampleCount: 8, referenceCellSize: Math.sqrt(32 ), traceSamplesMax: 512, accumulationMax: 1024},
   {lightmapSize: 3072, texelsPerPixel: Math.sqrt(1/32), sampleCount: 16, referenceCellSize: Math.sqrt(16), traceSamplesMax: 1024, accumulationMax: 1024},
   {lightmapSize: 4096, texelsPerPixel: Math.sqrt(1/16), sampleCount: 24, referenceCellSize: Math.sqrt(8), traceSamplesMax: 2048, accumulationMax: 2048},
-  {lightmapSize: 4096, texelsPerPixel: Math.sqrt(1/8), sampleCount: 32, referenceCellSize: Math.sqrt(4), traceSamplesMax: 8192, accumulationMax: 2048},
+  {lightmapSize: 6144, texelsPerPixel: Math.sqrt(1/8), sampleCount: 32, referenceCellSize: Math.sqrt(4), traceSamplesMax: 4096, accumulationMax: 2048},
 ];
 const QUALITY_DEFAULT = QUALITY_NAMES.indexOf('high');
 
@@ -71,15 +71,16 @@ export default class VirtualLightmap {
   private tileBuffer!: GPUBuffer;
   private tileTimeBuffer!: GPUBuffer;
   private lightingBuffer!: GPUBuffer;
-  //the slots in use: an evicted tile is replaced, so only the inserts in empty slots count
-  private tileCountBuffer: GPUBuffer;
+  //per texel how its light changes with the normal, with directional. See gradientBuffer in updateVirtualLightmap.wgsl
+  private gradientBuffer!: GPUBuffer;
   //per texel the highest bid of this frame
   private claimBuffer!: GPUBuffer;
   //the cells that trace this frame, and after those per screen cell the texel it bids on (from the claim pass to the
   //select pass): 2 slots per screen cell. Grows with the resolution
   private traceCellsBuffer: GPUBuffer | null = null;
   //the workgroups of the trace pass and the cell count, written by the select pass. Then the cells that wanted to trace,
-  //of the even and of the odd frames: see traceArgs in updateVirtualLightmap.wgsl
+  //of the even and of the odd frames, and the tile slots in use: see traceArgs in updateVirtualLightmap.wgsl. An evicted
+  //tile is replaced, so only the inserts in empty slots count
   private traceArgsBuffer: GPUBuffer;
   //a copy of traceArgsBuffer: a buffer can't be the indirect buffer and storage of the same dispatch
   private traceIndirectBuffer: GPUBuffer;
@@ -99,6 +100,9 @@ export default class VirtualLightmap {
   //the EVICT_FIRST of the shaders, see evictFirstParam
   private evictFirst = false;
   private evictFirstParam!: ParamBool;
+  //the DIRECTIONAL_LIGHTMAP of the shaders, see directionalParam
+  private directional = true;
+  private directionalParam!: ParamBool;
   private evictFrames!: ParamFloat;
   private evictDistance!: ParamFloat;
   //the frames a tile is unused at least before it can go, however far the camera went. See getEvictFrames
@@ -169,16 +173,15 @@ export default class VirtualLightmap {
     this.resolveMaterial = new VertexFragmentShader(this.renderer, 'resolveVirtualLightmap', resolveVirtualLightmap, {includes: [rayTraceScene, virtualLightmap, toneMap, normalPacking, gBufferPacking, cameraRay]});
     this.resolveMaterial.cullMode = 'none';
 
-    [...this.updateShaders, this.resolveMaterial].forEach(s => s.setConstant('TILE_SIZE', this.tileSize));
+    [...this.updateShaders, this.resolveMaterial].forEach(s => {
+      s.setConstant('TILE_SIZE', this.tileSize);
+      s.setConstant('DIRECTIONAL_LIGHTMAP', this.directional);
+    });
     this.createLightmapBuffers();
 
-    this.tileCountBuffer = this.renderer.createBuffer(4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     this.traceArgsBuffer = this.renderer.createBuffer(32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     this.traceIndirectBuffer = this.renderer.createBuffer(16, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST);
-    this.updateShaders.forEach(s => {
-      s.setBuffer('tileCount', this.tileCountBuffer);
-      s.setBuffer('traceArgs', this.traceArgsBuffer);
-    });
+    this.updateShaders.forEach(s => s.setBuffer('traceArgs', this.traceArgsBuffer));
     //read by the resolve for showTraceSamplesMax, on the gpu: no readback that waits for the frame
     this.resolveMaterial.setBuffer('traceArgs', this.traceArgsBuffer);
   }
@@ -189,6 +192,7 @@ export default class VirtualLightmap {
     this.tileBuffer?.destroy();
     this.tileTimeBuffer?.destroy();
     this.lightingBuffer?.destroy();
+    this.gradientBuffer?.destroy();
     this.claimBuffer?.destroy();
 
     this.tileCount = Math.pow(this.size / this.tileSize, 2);
@@ -196,6 +200,8 @@ export default class VirtualLightmap {
     this.tileTimeBuffer = this.renderer.createBuffer(this.tileCount * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     //rgb lighting + sample count as 4 x f16 per texel
     this.lightingBuffer = this.renderer.createBuffer(this.size * this.size * 8, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    //a word per texel, 64 MB at 4096. Without directional a word that is not read: the binding is in the layout
+    this.gradientBuffer = this.renderer.createBuffer(this.directional ? this.size * this.size * 4 : 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     this.claimBuffer = this.renderer.createBuffer(this.size * this.size * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
 
     [...this.updateShaders, this.resolveMaterial].forEach(s => {
@@ -203,6 +209,7 @@ export default class VirtualLightmap {
       s.setConstant('TILE_COUNT', this.tileCount);
       s.setBuffer('tileBuffer', this.tileBuffer);
       s.setBuffer('lightingBuffer', this.lightingBuffer);
+      s.setBuffer('gradientBuffer', this.gradientBuffer);
     });
     this.updateShaders.forEach(s => {
       s.setBuffer('tileTimeBuffer', this.tileTimeBuffer);
@@ -247,6 +254,11 @@ export default class VirtualLightmap {
     pgShared.addParamFloat('levelAngle', .5, 0, 1, pgSharedParams);
     //slots probed before a tile gives up
     pgShared.addParamInt('searchCount', 16, 1, 32, pgSharedParams);
+    //the texels also hold how their light changes with the normal, and the resolve lights every pixel with its shading
+    //normal (the normal maps) from that: the bumps show per pixel at any texel size. Else the paths of the texels start around the
+    //shading normal, so the bumps only show where the texels are smaller than them. Takes a word more per texel. A
+    //change compiles the shaders again and starts the lightmap over. See getRelighting in resolveVirtualLightmap.wgsl
+    this.directionalParam = pgShared.addParamBool('directional', this.directional);
     this.tileCountLog = pgShared.addLog('tiles: 0');
     pgShared.collapsed = true;
 
@@ -375,11 +387,16 @@ export default class VirtualLightmap {
       this.size = size;
       this.createLightmapBuffers();
     }
+    if(this.directionalParam.value != this.directional){
+      this.directional = this.directionalParam.value;
+      [...this.updateShaders, this.resolveMaterial].forEach(s => s.setConstant('DIRECTIONAL_LIGHTMAP', this.directional));
+      this.createLightmapBuffers();
+    }
     if(this.reset){
       this.renderer.clearBuffer(this.tileBuffer);
       this.renderer.clearBuffer(this.tileTimeBuffer);
       this.renderer.clearBuffer(this.lightingBuffer);
-      this.renderer.clearBuffer(this.tileCountBuffer);
+      this.renderer.clearBuffer(this.gradientBuffer);
       this.renderer.clearBuffer(this.claimBuffer);
       this.renderer.clearBuffer(this.traceArgsBuffer);
       this.refreshFrames = 0;
@@ -467,7 +484,8 @@ export default class VirtualLightmap {
     if(this.renderer.time.frameNumber % 30 == 0 && !this.tileCountReading){
       this.tileCountReading = true;
       const cellCount = countX * this.workGroupSizeX * countY * this.workGroupSizeY;
-      Promise.all([this.renderer.readBuffer(this.tileCountBuffer, Uint32Array), this.renderer.readBuffer(this.traceArgsBuffer, Uint32Array)]).then(([[count], traceArgs]) => {
+      this.renderer.readBuffer(this.traceArgsBuffer, Uint32Array).then(traceArgs => {
+        const count = traceArgs[6];
         //the cells that traced, and the ones that wanted to: 1 per texel that is still converging. Less traced when
         //that is over traceSamplesMax
         //and the wanted ones as a part of traceCellsMax: over 1 is limited by traceSamplesMax
@@ -490,6 +508,7 @@ export default class VirtualLightmap {
     this.resolveMaterial.setTexture('normalDepthTexture', gBuffer.views[1]);
     this.resolveMaterial.setTexture('albedoTexture', gBuffer.views[0]);
     this.resolveMaterial.setTexture('modelTexture', gBuffer.views[2]);
+    this.resolveMaterial.setTexture('shadingNormalTexture', gBuffer.views[3]);
     this.renderer.blit(null, destination, this.resolveMaterial);
   }
 
