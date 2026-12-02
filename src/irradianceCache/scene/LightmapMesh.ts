@@ -1,14 +1,26 @@
 import Vector3 from "webGPU-framework/renderer/math/Vector3";
 import LogGL from "webGPU-framework/renderer/core/LogGL";
 
-//the triangles a leaf of the BVH holds at most
-const LEAF_SIZE = 4;
+//the triangles a leaf of the BVH holds at most, at most 8 (see MESH_LEAF). A leaf costs no node of its own (its parent
+//holds its box), so small leaves are cheap: 2 instead of 4 traced the rays of Sponza 1.15x faster (Chrome, D3D12)
+const LEAF_SIZE = 2;
 //the bins of the SAH split per axis. 32 instead of 12 made updateVirtualLightmap 1.03x faster in Sponza (Chrome, D3D12)
 const BIN_COUNT = 32;
-//the entries of the traversal stack of traceMesh in rayTraceScene.wgsl, the BVH can be 1 deeper
+//the entries of the traversal stack of traceMesh in rayTraceScene.wgsl. Less than the worst case of the BVH (stackNeed,
+//48 in Sponza), but the rays use far less: in Sponza the deepest of 4M rays (bounces, sun rays) used 21, 130 per million
+//went over 16. A child that doesn't fit is not pushed, that ray can miss a surface. A stack of 48 made
+//updateVirtualLightmap 1.13x slower, and a BVH that keeps the worst case within 32 (less wide where it is deep) 1.04x
+//slower (Chrome, D3D12)
 export const MESH_STACK_SIZE = 32;
-//vec4s per triangle in meshBuffer, see getMeshTriangle in rayTraceScene.wgsl
-const TRIANGLE_VEC4S = 5;
+//vec4s per triangle in the hit section of meshBuffer and in its shade section, see getMeshTriangle in rayTraceScene.wgsl
+const TRIANGLE_VEC4S = 3;
+const SHADE_VEC4S = 2;
+//vec4s per node in meshBuffer: the min x, max x, min y, max y, min z and max z of its 4 children, then the 4 children
+const NODE_VEC4S = 7;
+//MESH_LEAF of rayTraceScene.wgsl: a child that is a leaf, MESH_LEAF | first triangle << 3 | triangle count - 1
+const MESH_LEAF = 0x80000000;
+//MESH_EMPTY of rayTraceScene.wgsl: a child slot of a node that is not used
+const MESH_EMPTY = 0xFFFFFFFF;
 //MESH_TRANSMIT_FLAG of rayTraceScene.wgsl, in the chart of a triangle that lets light through
 const MESH_TRANSMIT_FLAG = 0x80000000;
 
@@ -25,9 +37,14 @@ A triangle mesh with lightmap UVs, for the ray tracer of rayTraceScene.wgsl and 
  so the shader only needs the barycentrics: chart coordinate = uv * scale - the corner of the chart
 -every triangle has an albedo, so a mesh of many materials can be one model, and a chance that a ray passes through it
  (see getMeshTriangleAlbedo)
-meshBuffer, in vec4s: a header (node offset, triangle offset, chart offset, triangle count), the BVH nodes (2 each:
-min + left child or first triangle, max + triangle count, 0 for an inner node), the triangles in BVH order (see
-getMeshTriangle) and the chart sizes
+meshBuffer, in vec4s: a header (node offset, triangle offset, chart offset, triangle count), the BVH nodes, the
+triangles in BVH order in 2 sections (see getMeshTriangle) and the chart sizes.
+-the BVH is 4 wide: the binary SAH build (buildBVH) collapsed, a node takes the 4 largest nodes below it (see
+ collapseBVH). A node holds the boxes of its children (each axis of the 4 in a vec4, so the shader tests them as
+ vectors) and the children: a node index, or a leaf as its triangle range, so a leaf is never loaded as a node. Against
+ the binary BVH with a node per leaf it made updateVirtualLightmap 1.7x faster in Sponza (Chrome, D3D12)
+-the hit section holds what the hit test reads (v0, v1, v2), the shade section the rest. So the triangles of a leaf are
+ close together in memory
  */
 export default class LightmapMesh {
   public readonly triangleCount: number;
@@ -39,7 +56,12 @@ export default class LightmapMesh {
   public readonly sourceCenter = new Vector3();
   public sourceScale = 1;
   public readonly data: ArrayBuffer;
+  //of the binary build
   public bvhDepth = 0;
+  //the nodes of the 4 wide BVH in meshBuffer
+  public nodeCount4 = 0;
+  //the most entries the traversal stack of traceMesh can need, the worst case: see MESH_STACK_SIZE
+  public stackNeed = 0;
 
   private positions: Float32Array;
   private normals: Float32Array;
@@ -80,8 +102,8 @@ export default class LightmapMesh {
     this.data = this.pack();
 
     if(colors && colors.length != this.triangleCount) throw new Error('LightmapMesh: a color per triangle is needed');
-    if(LogGL.ENABLED) LogGL.log('LightmapMesh: triangles', this.triangleCount, 'charts', this.chartCount, 'BVH nodes', this.nodeCount.length, 'depth', this.bvhDepth);
-    if(this.bvhDepth - 1 > MESH_STACK_SIZE) LogGL.error('LightmapMesh: the BVH is deeper than the traversal stack of traceMesh');
+    //the worst case is not what the rays need, see MESH_STACK_SIZE
+    if(LogGL.ENABLED) LogGL.log('LightmapMesh: triangles', this.triangleCount, 'charts', this.chartCount, 'BVH nodes', this.nodeCount4, 'stack worst case', this.stackNeed, 'of', MESH_STACK_SIZE);
   }
 
   //the albedo (rgb in 0 to 1) and the chance a ray passes through the triangle (transmission, 0 for an opaque one) as a
@@ -364,11 +386,56 @@ export default class LightmapMesh {
     return (snorm(u) | (snorm(v) << 16)) >>> 0;
   }
 
+  //the binary BVH of buildBVH as a 4 wide one: a node takes the children of the binary node, and opens the inner child
+  //with the largest surface until it has 4 (or only leaves). Depth first, a node before the nodes below it. Returns the
+  //children of every node: the binary nodes, and what meshBuffer holds for them (a node index or a leaf)
+  private collapseBVH(): {nodes: number[], children: number[]}[] {
+    const isLeaf = (n: number) => this.nodeCount[n] > 0;
+    const area = (n: number) => {
+      const x = this.nodeMax[n * 3] - this.nodeMin[n * 3];
+      const y = this.nodeMax[n * 3 + 1] - this.nodeMin[n * 3 + 1];
+      const z = this.nodeMax[n * 3 + 2] - this.nodeMin[n * 3 + 2];
+      return x * y + y * z + z * x;
+    };
+    const result: {nodes: number[], children: number[]}[] = [];
+    //returns the index of the node, and the stack entries its traversal can need in the worst case: a node pushes all
+    //but the nearest of its children that are hit
+    const add = (node: number): [number, number] => {
+      const index = result.length;
+      result.push({nodes: [], children: []});
+      //a root that is a leaf is the only child
+      const nodes = isLeaf(node) ? [node] : [this.nodeLeftFirst[node], this.nodeLeftFirst[node] + 1];
+      while(nodes.length < 4){
+        let largest = -1;
+        for(let i = 0; i < nodes.length; i++){
+          if(!isLeaf(nodes[i]) && (largest < 0 || area(nodes[i]) > area(nodes[largest]))) largest = i;
+        }
+        if(largest < 0) break;
+        const n = nodes[largest];
+        nodes.splice(largest, 1, this.nodeLeftFirst[n], this.nodeLeftFirst[n] + 1);
+      }
+      let need = 0;
+      const children = nodes.map(n => {
+        if(isLeaf(n)) return (MESH_LEAF | (this.nodeLeftFirst[n] << 3) | (this.nodeCount[n] - 1)) >>> 0;
+        const [child, childNeed] = add(n);
+        need = Math.max(need, childNeed);
+        return child;
+      });
+      result[index] = {nodes, children};
+      return [index, need + nodes.length - 1];
+    };
+    this.stackNeed = add(0)[1];
+    return result;
+  }
+
   private pack(): ArrayBuffer {
-    const nodeCount = this.nodeCount.length;
+    if(LEAF_SIZE > 8) throw new Error('LightmapMesh: a leaf holds at most 8 triangles, see MESH_LEAF');
+    const bvh4 = this.collapseBVH();
+    const nodeCount = this.nodeCount4 = bvh4.length;
     const nodeOffset = 1;
-    const triangleOffset = nodeOffset + nodeCount * 2;
-    const chartOffset = triangleOffset + this.triangleCount * TRIANGLE_VEC4S;
+    const triangleOffset = nodeOffset + nodeCount * NODE_VEC4S;
+    const shadeOffset = triangleOffset + this.triangleCount * TRIANGLE_VEC4S;
+    const chartOffset = shadeOffset + this.triangleCount * SHADE_VEC4S;
     const vec4Count = chartOffset + this.chartCount;
     const buffer = new ArrayBuffer(vec4Count * 16);
     const f = new Float32Array(buffer);
@@ -376,18 +443,25 @@ export default class LightmapMesh {
 
     u.set([nodeOffset, triangleOffset, chartOffset, this.triangleCount], 0);
 
-    for(let i = 0; i < nodeCount; i++){
-      const o = (nodeOffset + i * 2) * 4;
-      f.set(this.nodeMin.slice(i * 3, i * 3 + 3), o);
-      u[o + 3] = this.nodeLeftFirst[i];
-      f.set(this.nodeMax.slice(i * 3, i * 3 + 3), o + 4);
-      u[o + 7] = this.nodeCount[i];
-    }
+    bvh4.forEach(({nodes, children}, i) => {
+      const o = (nodeOffset + i * NODE_VEC4S) * 4;
+      //an empty slot keeps a zero box, the shader skips it by MESH_EMPTY
+      for(let j = 0; j < 4; j++){
+        const n = nodes[j];
+        u[o + 24 + j] = j < nodes.length ? children[j] : MESH_EMPTY;
+        if(j >= nodes.length) continue;
+        for(let a = 0; a < 3; a++){
+          f[o + a * 8 + j] = this.nodeMin[n * 3 + a];
+          f[o + a * 8 + 4 + j] = this.nodeMax[n * 3 + a];
+        }
+      }
+    });
 
     const p = this.positions, nm = this.normals, idx = this.indices;
     for(let i = 0; i < this.triangleCount; i++){
       const t = this.order[i];
       const o = (triangleOffset + i * TRIANGLE_VEC4S) * 4;
+      const so = (shadeOffset + i * SHADE_VEC4S) * 4;
       const v = [idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]];
       const normal = (k: number) => this.packNormal(nm[v[k] * 3], nm[v[k] * 3 + 1], nm[v[k] * 3 + 2]);
       for(let k = 0; k < 3; k++){
@@ -399,11 +473,11 @@ export default class LightmapMesh {
       u[o + 3] = (this.charts[t] | (transmissive ? MESH_TRANSMIT_FLAG : 0)) >>> 0;
       u[o + 7] = normal(0);
       u[o + 11] = normal(1);
-      f.set(this.chartCoords.subarray(t * 6, t * 6 + 4), o + 12);
-      f.set(this.chartCoords.subarray(t * 6 + 4, t * 6 + 6), o + 16);
-      u[o + 18] = normal(2);
+      f.set(this.chartCoords.subarray(t * 6, t * 6 + 4), so);
+      f.set(this.chartCoords.subarray(t * 6 + 4, t * 6 + 6), so + 4);
+      u[so + 6] = normal(2);
       //white and opaque without colors
-      u[o + 19] = this.colors ? this.colors[t] : 0x00ffffff;
+      u[so + 7] = this.colors ? this.colors[t] : 0x00ffffff;
     }
 
     for(let c = 0; c < this.chartCount; c++){

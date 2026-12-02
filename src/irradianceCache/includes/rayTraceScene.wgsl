@@ -55,8 +55,15 @@ const PRIMITIVE_MESH = 3u;
 //the triangle mesh of the mesh models, see LightmapMesh.ts. Declared here instead of in the including shaders, at a
 //binding they leave free. Bind it with Scene.bind
 @group(0) @binding(16) var<storage, read> meshBuffer : array<vec4<f32>>;
-//vec4s per triangle, see getMeshTriangle
-const MESH_TRIANGLE_SIZE = 5u;
+//vec4s per triangle in the hit section (what intersectTriangle reads) and in the shade section, see getMeshTriangle
+const MESH_TRIANGLE_SIZE = 3u;
+const MESH_SHADE_SIZE = 2u;
+//vec4s per node of the BVH: the min x, max x, min y, max y, min z and max z of its 4 children, then the children. See
+//LightmapMesh.pack
+const MESH_NODE_SIZE = 7u;
+//a child that is a leaf: MESH_LEAF | first triangle << 3 | triangle count - 1. Else a node index, or MESH_EMPTY
+const MESH_LEAF = 0x80000000u;
+const MESH_EMPTY = 0xFFFFFFFFu;
 //MESH_STACK_SIZE of LightmapMesh.ts
 const MESH_STACK_SIZE = 32u;
 const MESH_NONE = 0xFFFFFFFFu;
@@ -79,11 +86,19 @@ fn getMeshTriangleOffset(triangle: u32) -> u32 {
 	return bitcast<u32>(meshBuffer[0].y) + triangle * MESH_TRIANGLE_SIZE;
 }
 
-//a triangle: v0 + chart, v1 + n0, v2 + n1, c0 + c1, c2 + n2 + albedo. The normals octahedral, see LightmapMesh.packNormal
+//the shade section is after the hit section of all triangles
+fn getMeshShadeOffset(triangle: u32) -> u32 {
+	let header = meshBuffer[0];
+	return bitcast<u32>(header.y) + bitcast<u32>(header.w) * MESH_TRIANGLE_SIZE + triangle * MESH_SHADE_SIZE;
+}
+
+//a triangle: in the hit section v0 + chart, v1 + n0, v2 + n1, in the shade section c0 + c1, c2 + n2 + albedo. The
+//normals octahedral, see LightmapMesh.packNormal
 fn getMeshTriangle(triangle: u32) -> MeshTriangle {
 	let o = getMeshTriangleOffset(triangle);
+	let s = getMeshShadeOffset(triangle);
 	let a = meshBuffer[o];
-	let c = meshBuffer[o + 3u];
+	let c = meshBuffer[s];
 	var t: MeshTriangle;
 	t.v0 = a.xyz;
 	t.v1 = meshBuffer[o + 1u].xyz;
@@ -91,7 +106,7 @@ fn getMeshTriangle(triangle: u32) -> MeshTriangle {
 	t.chart = bitcast<u32>(a.w) & ~MESH_TRANSMIT_FLAG;
 	t.c0 = c.xy;
 	t.c1 = c.zw;
-	t.c2 = meshBuffer[o + 4u].xy;
+	t.c2 = meshBuffer[s + 1u].xy;
 	return t;
 }
 
@@ -108,14 +123,14 @@ fn meshDecodeNormal(packed: f32) -> vec3<f32> {
 fn getMeshVertex(triangle: u32, corner: u32) -> vec4<f32> {
 	let o = getMeshTriangleOffset(triangle);
 	//the normal of v0 is next to v1, of v1 next to v2
-	let normal = select(meshBuffer[o + corner + 1u].w, meshBuffer[o + 4u].z, corner == 2u);
+	let normal = select(meshBuffer[o + corner + 1u].w, meshBuffer[getMeshShadeOffset(triangle) + 1u].z, corner == 2u);
 	return vec4(meshBuffer[o + corner].xyz, normal);
 }
 
 //the albedo of a triangle (rgb, times the color of the model) and the chance a ray passes through it (a), rgba8 unorm.
 //See LightmapMesh.packColor
 fn getMeshTriangleAlbedo(triangle: u32) -> vec4<f32> {
-	return unpack4x8unorm(bitcast<u32>(meshBuffer[getMeshTriangleOffset(triangle) + 4u].w));
+	return unpack4x8unorm(bitcast<u32>(meshBuffer[getMeshShadeOffset(triangle) + 1u].w));
 }
 
 fn getMeshTriangleColor(triangle: u32) -> vec3<f32> {
@@ -215,7 +230,8 @@ fn intersectTriangle(ro: vec3<f32>, rd: vec3<f32>, triangle: u32) -> vec4<f32> {
 
 //the local normal (xyz) and the local distance (w) of the closest triangle, w is MAX_DIST on a miss. Keeps the triangle in
 //meshHitTriangle. The normal is the smooth one, on the side the ray comes from: a mesh doesn't have to be closed.
-//The BVH is in local space, see LightmapMesh.buildBVH: the near child is visited next and the far one pushed.
+//The BVH is in local space and 4 wide, see LightmapMesh.pack: the boxes of the 4 children are tested at once, the
+//nearest that is hit is visited next and the others are pushed, the farthest first.
 //A transmissive triangle that the ray passes through (see passSurface) is no hit, it goes into meshPassTint. The
 //traversal doesn't visit the triangles in order, so a pass can be behind the closest hit: see getModelHit.
 //anyHit: stops at the first triangle that stops the ray (a shadow ray), not the closest one. modelIndex: for the passes
@@ -226,26 +242,25 @@ fn traceMesh(ro: vec3<f32>, rd: vec3<f32>, distBound: vec2<f32>, anyHit: bool, m
 
 	var stack: array<u32, MESH_STACK_SIZE>;
 	var stackSize = 0u;
+	//a node index, or a leaf (MESH_LEAF)
 	var node = 0u;
 	var best = vec3(distBound.y, 0., 0.);
 	var bestTriangle = MESH_NONE;
 	meshPassTint = vec3(1.);
 	meshPassFar = 0.;
 	loop {
-		let a = meshBuffer[nodeOffset + node * 2u];
-		let b = meshBuffer[nodeOffset + node * 2u + 1u];
-		let leftFirst = bitcast<u32>(a.w);
-		let count = bitcast<u32>(b.w);
 		var pop = true;
-		if(count > 0u){
+		if(node >= MESH_LEAF){
+			let first = (node & ~MESH_LEAF) >> 3u;
+			let count = (node & 7u) + 1u;
 			for(var i = 0u; i < count; i++){
-				let hit = intersectTriangle(ro, rd, leftFirst + i);
+				let hit = intersectTriangle(ro, rd, first + i);
 				if(hit.x >= distBound.x && hit.x < best.x){
-					if(hit.w > 0. && passSurface(ro, rd, hit.x, leftFirst + i, modelIndex)){
+					if(hit.w > 0. && passSurface(ro, rd, hit.x, first + i, modelIndex)){
 						continue;
 					}
 					best = hit.xyz;
-					bestTriangle = leftFirst + i;
+					bestTriangle = first + i;
 					if(anyHit){
 						break;
 					}
@@ -255,20 +270,39 @@ fn traceMesh(ro: vec3<f32>, rd: vec3<f32>, distBound: vec2<f32>, anyHit: bool, m
 				break;
 			}
 		}else{
-			let l = meshBuffer[nodeOffset + leftFirst * 2u];
-			let lMax = meshBuffer[nodeOffset + leftFirst * 2u + 1u];
-			let r = meshBuffer[nodeOffset + leftFirst * 2u + 2u];
-			let rMax = meshBuffer[nodeOffset + leftFirst * 2u + 3u];
-			let tL = intersectAABB(roInvRd, invRd, l.xyz, lMax.xyz);
-			let tR = intersectAABB(roInvRd, invRd, r.xyz, rMax.xyz);
-			let dL = select(MAX_DIST, max(tL.x, 0.), tL.y >= max(tL.x, 0.) && tL.x < best.x);
-			let dR = select(MAX_DIST, max(tR.x, 0.), tR.y >= max(tR.x, 0.) && tR.x < best.x);
-			if(min(dL, dR) < MAX_DIST){
-				let leftNear = dL <= dR;
-				node = select(leftFirst + 1u, leftFirst, leftNear);
+			//the slabs of the 4 boxes, an axis per vec4 (see intersectAABB)
+			let o = nodeOffset + node * MESH_NODE_SIZE;
+			let x0 = fma(meshBuffer[o], vec4(invRd.x), -vec4(roInvRd.x));
+			let x1 = fma(meshBuffer[o + 1u], vec4(invRd.x), -vec4(roInvRd.x));
+			let y0 = fma(meshBuffer[o + 2u], vec4(invRd.y), -vec4(roInvRd.y));
+			let y1 = fma(meshBuffer[o + 3u], vec4(invRd.y), -vec4(roInvRd.y));
+			let z0 = fma(meshBuffer[o + 4u], vec4(invRd.z), -vec4(roInvRd.z));
+			let z1 = fma(meshBuffer[o + 5u], vec4(invRd.z), -vec4(roInvRd.z));
+			let children = bitcast<vec4<u32>>(meshBuffer[o + 6u]);
+			let tNear = max(max(min(x0, x1), min(y0, y1)), max(min(z0, z1), vec4(0.)));
+			let tFar = min(min(max(x0, x1), max(y0, y1)), max(z0, z1));
+			let isHit = (tNear <= tFar) & (tNear < vec4(best.x)) & (children != vec4(MESH_EMPTY));
+			var d = select(vec4(MAX_DIST), tNear, isHit);
+			var c = children;
+			//nearest first, a sorting network
+			if(d.y < d.x){ d = d.yxzw; c = c.yxzw; }
+			if(d.w < d.z){ d = d.xywz; c = c.xywz; }
+			if(d.z < d.x){ d = d.zyxw; c = c.zyxw; }
+			if(d.w < d.y){ d = d.xwzy; c = c.xwzy; }
+			if(d.z < d.y){ d = d.xzyw; c = c.xzyw; }
+			if(d.x < MAX_DIST){
+				node = c.x;
 				pop = false;
-				if(max(dL, dR) < MAX_DIST && stackSize < MESH_STACK_SIZE){
-					stack[stackSize] = select(leftFirst, leftFirst + 1u, leftNear);
+				if(d.w < MAX_DIST && stackSize < MESH_STACK_SIZE){
+					stack[stackSize] = c.w;
+					stackSize++;
+				}
+				if(d.z < MAX_DIST && stackSize < MESH_STACK_SIZE){
+					stack[stackSize] = c.z;
+					stackSize++;
+				}
+				if(d.y < MAX_DIST && stackSize < MESH_STACK_SIZE){
+					stack[stackSize] = c.y;
 					stackSize++;
 				}
 			}
@@ -291,7 +325,7 @@ fn traceMesh(ro: vec3<f32>, rd: vec3<f32>, distBound: vec2<f32>, anyHit: bool, m
 	let v1 = meshBuffer[o + 1u];
 	let v2 = meshBuffer[o + 2u];
 	let w = vec3(1. - best.y - best.z, best.y, best.z);
-	var n = meshDecodeNormal(v1.w) * w.x + meshDecodeNormal(v2.w) * w.y + meshDecodeNormal(meshBuffer[o + 4u].z) * w.z;
+	var n = meshDecodeNormal(v1.w) * w.x + meshDecodeNormal(v2.w) * w.y + meshDecodeNormal(meshBuffer[getMeshShadeOffset(bestTriangle) + 1u].z) * w.z;
 	let geometric = cross(v1.xyz - v0.xyz, v2.xyz - v0.xyz);
 	n = select(n, -n, dot(geometric, rd) > 0.);
 	return vec4(normalize(n), best.x);
