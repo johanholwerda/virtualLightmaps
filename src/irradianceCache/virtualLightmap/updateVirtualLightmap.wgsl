@@ -975,31 +975,73 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 	}
 }
 
+/*
+The counters of select_main are summed per workgroup first, then added to traceArgs with 1 atomic per counter and
+workgroup, and traceArgs[5 - parity] is read once per workgroup. Per cell, all the cells of the screen did their atomics
+on the same few words, and those run one after the other: on D3D12 even an atomicLoad is an atomic read-modify-write.
+In the sky visibility lightmap of MapWorld (the same select_main) that took it from .25 to .07 ms (dawn.node, RTX 3080,
+1080p). The winners of a workgroup get consecutive places in traceCells: the order was the one of the atomics before,
+so it was not fixed either
+ */
+var<workgroup> selectWins: atomic<u32>;
+var<workgroup> selectSurvivors: atomic<u32>;
+var<workgroup> selectPrevious: u32;
+var<workgroup> selectBase: u32;
+
 @compute @workgroup_size(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y, 1)
-fn select_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
+fn select_main(
+	@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>,
+	@builtin(local_invocation_index) localIndex : u32
+) {
 	let cellID = GlobalInvocationID.xy;
+	let parity = u32(uniforms.frame) & 1u;
+	if(localIndex == 0u){
+		atomicStore(&selectWins, 0u);
+		atomicStore(&selectSurvivors, 0u);
+		selectPrevious = atomicLoad(&traceArgs[5u - parity]);
+	}
+	workgroupBarrier();
 	//the texel claim_main found: the cells that lose or didn't bid stop here, without a look at the gBuffer or the lightmap
 	let texelIndex = traceCells[getCellTexelSlot(cellID)];
 	let key = getClaimKey(cellID);
-	if(texelIndex == TILE_NONE || atomicLoad(&claimBuffer[texelIndex]) != key){
-		return;
-	}
-	//at most traceCellsMax cells trace: a view of texels that are all new (the camera turns fast) would trace every cell
-	//in 1 frame. A cell that is left out traced nothing and its texel is as it was, so it bids again next frame.
-	//The cells over the limit are the last ones to get here, which is the same part of the screen every frame. So when
-	//the previous frame had more winners than the limit, a random part of them is left out first, as many as were too
-	//much then: the limit itself only cuts off what is left, the frame the count jumps and the noise of the random part
-	let parity = u32(uniforms.frame) & 1u;
-	atomicAdd(&traceArgs[4u + parity], 1u);
-	let previous = atomicLoad(&traceArgs[5u - parity]);
-	//TODO: consider writing out uniforms.traceCellsMax
-	if(previous > uniforms.traceCellsMax){
-		let random = f32(tileHash(key ^ 0x9E3779B9u) >> 8u) / 16777216.;
-		if(random * f32(previous) >= f32(uniforms.traceCellsMax)){
-			return;
+	var won = texelIndex != TILE_NONE && atomicLoad(&claimBuffer[texelIndex]) == key;
+	//the place of the cell among the ones of its workgroup that trace
+	var local = 0u;
+	if(won){
+		//at most traceCellsMax cells trace: a view of texels that are all new (the camera turns fast) would trace every cell
+		//in 1 frame. A cell that is left out traced nothing and its texel is as it was, so it bids again next frame.
+		//The cells over the limit are the last ones to get here, which is the same part of the screen every frame. So when
+		//the previous frame had more winners than the limit, a random part of them is left out first, as many as were too
+		//much then: the limit itself only cuts off what is left, the frame the count jumps and the noise of the random part
+		atomicAdd(&selectWins, 1u);
+		let previous = selectPrevious;
+		//TODO: consider writing out uniforms.traceCellsMax
+		if(previous > uniforms.traceCellsMax){
+			let random = f32(tileHash(key ^ 0x9E3779B9u) >> 8u) / 16777216.;
+			if(random * f32(previous) >= f32(uniforms.traceCellsMax)){
+				won = false;
+			}
+		}
+		if(won){
+			local = atomicAdd(&selectSurvivors, 1u);
 		}
 	}
-	let index = atomicAdd(&traceArgs[3], 1u);
+	workgroupBarrier();
+	if(localIndex == 0u){
+		let wins = atomicLoad(&selectWins);
+		if(wins > 0u){
+			atomicAdd(&traceArgs[4u + parity], wins);
+		}
+		let survivors = atomicLoad(&selectSurvivors);
+		if(survivors > 0u){
+			selectBase = atomicAdd(&traceArgs[3], survivors);
+		}
+	}
+	workgroupBarrier();
+	if(!won){
+		return;
+	}
+	let index = selectBase + local;
 	if(index >= uniforms.traceCellsMax){
 		return;
 	}
@@ -1018,6 +1060,10 @@ fn select_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 var<workgroup> pathSums: array<vec3<f32>, TRACE_GROUP_SIZE>;
 //the sun sample of a thread, see trace_main
 var<workgroup> sunSamples: array<vec3<f32>, TRACE_GROUP_SIZE>;
+//the cells that trace, read from traceArgs once per workgroup instead of by every thread: on D3D12 an atomicLoad is an
+//atomic read-modify-write, and all the threads of the pass on 1 word ran one after the other (in MapWorld's sky
+//visibility lightmap that was a third of its trace pass)
+var<workgroup> groupTraceCells: u32;
 
 //traceLanes threads per cell, which each trace every traceLanes-th of its sampleCount paths: the paths are sequential
 //in a thread, so 1 thread per cell makes a frame with few cells to trace (most texels resolved) wait on the latency of
@@ -1034,7 +1080,11 @@ fn trace_main(
 	let cell = GlobalInvocationID.x / lanes;
 	let lane = GlobalInvocationID.x % lanes;
 	//the count went on past the limit, see select_main
-	var hasCell = cell < min(atomicLoad(&traceArgs[3]), uniforms.traceCellsMax);
+	if(localIndex == 0u){
+		groupTraceCells = min(atomicLoad(&traceArgs[3]), uniforms.traceCellsMax);
+	}
+	workgroupBarrier();
+	var hasCell = cell < groupTraceCells;
 	var cellID = vec2(0u);
 	var point: CellPoint;
 	if(hasCell){
