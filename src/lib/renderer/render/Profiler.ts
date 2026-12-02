@@ -1,4 +1,7 @@
 
+// The total GPU time of a frame, and the label and the time in ms of each of its passes.
+export type ProfilerFrameCallback = (totalMs: number, labels: string[], passMs: number[]) => void;
+
 export default class Profiler {
     // Shared toggle state, so the gui switch survives a renderer (re)creation.
     private static enabledGlobal: boolean = false;
@@ -39,14 +42,19 @@ export default class Profiler {
     private avgSampleCount: number = 0;
     private avgSum: number = 0;
     private wasVisible: boolean = false;
+    // The mean time of each pass over the same window: the sum of the frames it ran in (a pass that only runs in some
+    // frames is averaged over those) and its share of the mean total. One frame's times jump with the GPU clocks, its
+    // share of the frame much less. Keyed by the label and its occurrence in the frame (a label can repeat).
+    private passSamples: Map<string, { ms: Float32Array, ran: Uint8Array, sum: number, count: number }> = new Map();
 
     // Running totals for benchmarks: diff them over a window of frames to get the mean GPU time.
     public totalMsSum: number = 0;
     public totalMsCount: number = 0;
     // Passes that got no timestamps because MAX_QUERIES was reached; a total with dropped passes is incomplete.
     public droppedPassCount: number = 0;
-    // Called with the total GPU time of every frame that is read back, for a min and max over a window of frames.
-    private frameCallbacks: ((totalMs: number) => void)[] = [];
+    // Called with the total GPU time of every frame that is read back, for a min and max over a window of frames, and
+    // with the label and the time of each pass.
+    private frameCallbacks: ProfilerFrameCallback[] = [];
 
     public init(device: GPUDevice, canvasParent: HTMLElement) {
         this.device = device;
@@ -86,7 +94,9 @@ export default class Profiler {
         this.debugDiv.style.color = '#00ff00';
         this.debugDiv.style.padding = '10px';
         this.debugDiv.style.fontFamily = 'monospace';
-        this.debugDiv.style.fontSize = '12px';
+        // a pass per line: never wrapped (it goes out of view instead), smaller on a narrow screen so it mostly fits
+        this.debugDiv.style.fontSize = 'clamp(8px, 2.4vw, 12px)';
+        this.debugDiv.style.whiteSpace = 'nowrap';
         this.debugDiv.style.pointerEvents = 'none';
         this.debugDiv.style.zIndex = '1000';
         this.debugDiv.style.display = 'none';
@@ -98,11 +108,11 @@ export default class Profiler {
         canvasParent.appendChild(this.debugDiv);
     }
 
-    public addFrameCallback(callback: (totalMs: number) => void) {
+    public addFrameCallback(callback: ProfilerFrameCallback) {
         this.frameCallbacks.push(callback);
     }
 
-    public removeFrameCallback(callback: (totalMs: number) => void) {
+    public removeFrameCallback(callback: ProfilerFrameCallback) {
         const index = this.frameCallbacks.indexOf(callback);
         if (index >= 0) this.frameCallbacks.splice(index, 1);
     }
@@ -166,6 +176,7 @@ export default class Profiler {
             this.avgSampleIndex = 0;
             this.avgSampleCount = 0;
             this.avgSum = 0;
+            this.passSamples.clear();
             this.wasVisible = true;
         }
 
@@ -219,18 +230,20 @@ export default class Profiler {
                     let logText = '';
 
                     let totalMs = 0;
+                    const passMs: number[] = [];
                     for (let i = 0; i < queryLabels.length; i++) {
                         const start = times[i * 2];
                         const end = times[i * 2 + 1];
                         const durationNs = Number(end - start);
                         const durationMs = durationNs / 1000000;
                         totalMs += durationMs;
-                        logText += `${queryLabels[i]}: ${durationMs.toFixed(3)}ms<br>`;
+                        passMs.push(durationMs);
                     }
+                    const passAvg = this.updatePassAverages(queryLabels, passMs);
 
                     this.totalMsSum += totalMs;
                     this.totalMsCount++;
-                    this.frameCallbacks.forEach(callback => callback(totalMs));
+                    this.frameCallbacks.forEach(callback => callback(totalMs, queryLabels, passMs));
 
                     // Ring buffer: replace the oldest sample and keep a running sum.
                     this.avgSum += totalMs - this.avgSamples[this.avgSampleIndex];
@@ -238,6 +251,10 @@ export default class Profiler {
                     this.avgSampleIndex = (this.avgSampleIndex + 1) % this.AVG_WINDOW;
                     if (this.avgSampleCount < this.AVG_WINDOW) this.avgSampleCount++;
                     const avgTotal = this.avgSum / this.avgSampleCount;
+                    for (let i = 0; i < queryLabels.length; i++) {
+                        const share = avgTotal > 0 ? passAvg[i] / avgTotal * 100 : 0;
+                        logText += `${queryLabels[i]}: ${passMs[i].toFixed(3)}ms (avg ${passAvg[i].toFixed(3)}, ${share.toFixed(1)}%)<br>`;
+                    }
                     logText += `<br><b>Total: ${totalMs.toFixed(3)}ms (avg ${avgTotal.toFixed(3)}ms, ${this.AVG_WINDOW}-frame)</b>`;
 
                     if (this.debugDiv) {
@@ -254,6 +271,40 @@ export default class Profiler {
                 this.readBufferAvailable[bufferIndex] = true;
             }
         }
+    }
+
+    // The passes of a frame into their windows (the same AVG_WINDOW frames as the total), returns the mean of each
+    private updatePassAverages(labels: string[], passMs: number[]): number[] {
+        const slot = this.avgSampleIndex;
+        const occurrences = new Map<string, number>();
+        const seen = new Set<string>();
+        const means: number[] = [];
+        for (let i = 0; i < labels.length; i++) {
+            const n = occurrences.get(labels[i]) ?? 0;
+            occurrences.set(labels[i], n + 1);
+            const key = labels[i] + '#' + n;
+            seen.add(key);
+            let p = this.passSamples.get(key);
+            if (!p) {
+                p = { ms: new Float32Array(this.AVG_WINDOW), ran: new Uint8Array(this.AVG_WINDOW), sum: 0, count: 0 };
+                this.passSamples.set(key, p);
+            }
+            p.sum += passMs[i] - p.ms[slot];
+            p.count += 1 - p.ran[slot];
+            p.ms[slot] = passMs[i];
+            p.ran[slot] = 1;
+            means.push(p.sum / p.count);
+        }
+        // the passes that didn't run in this frame leave the window at this slot
+        for (const [key, p] of this.passSamples) {
+            if (seen.has(key)) continue;
+            p.sum -= p.ms[slot];
+            p.count -= p.ran[slot];
+            p.ms[slot] = 0;
+            p.ran[slot] = 0;
+            if (p.count === 0) this.passSamples.delete(key);
+        }
+        return means;
     }
 
     public destruct() {

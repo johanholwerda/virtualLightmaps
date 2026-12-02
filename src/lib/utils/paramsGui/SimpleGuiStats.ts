@@ -104,32 +104,23 @@ export function guiCreateStats(parent: HTMLElement, name = 'FPS'): HTMLDivElemen
   return row;
 }
 
-export function guiCreateProfilerToggle(parent: HTMLElement, name = 'profiler') {
-  const checkbox = document.createElement('input');
-  checkbox.id = 'input-profiler';
-  checkbox.type = 'checkbox';
-  checkbox.title = name;
-  checkbox.checked = Profiler.isEnabled();
-  checkbox.addEventListener('change', () => Profiler.setEnabled(checkbox.checked));
-
-  parent.appendChild(checkbox);
-}
-
-//only shown when UncappedFrames is installed (the sandbox bootstrap does that)
-export function guiCreateUncappedToggle(parent: HTMLElement, name = 'uncapped: frames not tied to vsync') {
-  if (!UncappedFrames.isInstalled()) return;
-
+//profiles the gpu passes and, when UncappedFrames is installed (the sandbox bootstrap does that), unties the frames
+//from vsync, so the timings show what the gpu can do at full load
+export function guiCreateProfileToggle(parent: HTMLElement, name = 'profile: gpu pass timings, frames not tied to vsync') {
   const label = document.createElement('span');
   label.className = 'gui-stats-toggle';
   label.title = name;
-  label.textContent = 'uncapped';
+  label.textContent = 'profile';
 
   const checkbox = document.createElement('input');
-  checkbox.id = 'input-uncapped';
+  checkbox.id = 'input-profile';
   checkbox.type = 'checkbox';
   checkbox.title = name;
-  checkbox.checked = UncappedFrames.isEnabled();
-  checkbox.addEventListener('change', () => UncappedFrames.setEnabled(checkbox.checked));
+  checkbox.checked = Profiler.isEnabled();
+  checkbox.addEventListener('change', () => {
+    Profiler.setEnabled(checkbox.checked);
+    UncappedFrames.setEnabled(checkbox.checked);
+  });
 
   label.addEventListener('click', () => checkbox.click());
   parent.appendChild(label);

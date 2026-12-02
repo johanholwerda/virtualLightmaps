@@ -130,7 +130,7 @@ export default class IrradianceCacheDraw {
     const drawModeNames = ['octreeSplat', 'octreeResolve', 'octreeRayMarch', 'octreeDebug', 'spatialHash', 'virtualLightmap', 'reprojectAndFill', 'temporalAccumulation', 'temporalAccumulateHalfRes', 'albedo', 'normal', 'modelID', 'triangleIndex', 'groundTruth'];
     this.drawMode = paramGroup.addParamSelect('drawMode', DrawMode.VIRTUAL_LIGHTMAP, drawModeNames);
     //one exposure for all the draw modes, the lighting is HDR
-    paramGroup.addParamFloat('exposure', 1, 0, 2, { materials: paramGroupMaterials });
+    paramGroup.addParamFloat('exposure', 1.5, 0, 3, { materials: paramGroupMaterials });
     this.taa.init(paramGroup);
     this.scene.init();
     const cachedPathMaterials = [

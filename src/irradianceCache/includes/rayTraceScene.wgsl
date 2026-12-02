@@ -26,7 +26,11 @@ struct BVHNode {
 struct HitResult{
 	color : vec3<f32>,
 	normal : vec3<f32>,
-	distance: f32
+	distance: f32,
+	//the chance a ray passes through the closest hit, see getMeshTriangleAlbedo. Only during traceRay
+	transmit: f32,
+	//what the surfaces the ray passed through let through, their albedo each. 1 when it passed none. See traceRay
+	transmission: vec3<f32>,
 }
 
 const MIN_DIST: f32 = 0.0001;
@@ -110,9 +114,35 @@ fn getMeshVertex(triangle: u32, corner: u32) -> vec4<f32> {
 	return vec4(meshBuffer[o + corner].xyz, normal);
 }
 
-//the albedo of a triangle, rgba8 unorm (see LightmapMesh.packColor). Times the color of the model
+//the albedo of a triangle (rgb, times the color of the model) and the chance a ray passes through it (a), rgba8 unorm.
+//See LightmapMesh.packColor
+fn getMeshTriangleAlbedo(triangle: u32) -> vec4<f32> {
+	return unpack4x8unorm(bitcast<u32>(meshBuffer[getMeshTriangleOffset(triangle) + 4u].w));
+}
+
 fn getMeshTriangleColor(triangle: u32) -> vec3<f32> {
-	return unpack4x8unorm(bitcast<u32>(meshBuffer[getMeshTriangleOffset(triangle) + 4u].w)).rgb;
+	return getMeshTriangleAlbedo(triangle).rgb;
+}
+
+//the most surfaces a ray passes through, see traceRay. The next one stops it
+const TRANSMIT_PASSES_MAX = 4u;
+
+//what a ray that passes through a surface with this albedo keeps. The root: the surfaces that let light through are
+//thin closed solids (the curtains of Sponza), a ray passes 2 surfaces and gets the albedo once
+fn getSurfaceTransmission(albedo: vec3<f32>) -> vec3<f32> {
+	return sqrt(albedo);
+}
+
+//0 to 1, whether a ray passes through the surface it hits at p. From the hit point and the direction: those differ for
+//every ray, so no seed has to come from the shaders
+fn getTransmitRandom(p: vec3<f32>, rd: vec3<f32>) -> f32 {
+	var h = bitcast<vec3<u32>>(p) ^ (bitcast<vec3<u32>>(rd) * vec3(747796405u, 2891336453u, 277803737u));
+	//pcg3d
+	h = h * 1664525u + 1013904223u;
+	h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
+	h ^= h >> vec3(16u);
+	h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
+	return f32(h.x >> 8u) / 16777216.;
 }
 
 //the size of a chart in local units
@@ -398,9 +428,12 @@ fn intersectModel(ro: vec3<f32>, rd: vec3<f32>, modelIndex: u32, result: ptr<fun
 	if (hit.w < (*result).distance) {
 		(*result).normal = normalize(rotateQuaternion(sceneBuffer[modelIndex].quaternion, hit.xyz));
 		(*result).color = sceneBuffer[modelIndex].color;
+		(*result).transmit = 0.;
 		//traceMesh set meshHitTriangle, for the other primitives it is from an earlier mesh
 		if(u32(sceneBuffer[modelIndex].primitiveType) == PRIMITIVE_MESH){
-			(*result).color *= getMeshTriangleColor(meshHitTriangle);
+			let albedo = getMeshTriangleAlbedo(meshHitTriangle);
+			(*result).color *= albedo.rgb;
+			(*result).transmit = albedo.a;
 		}
 		(*result).distance = hit.w;
 		if(TRACK_HIT_MODEL){
@@ -509,15 +542,47 @@ fn traceBVH(ro: vec3<f32>, rd: vec3<f32>, result: ptr<function, HitResult>) {
 
 	if(hitModel >= BVH_LEAF) {
 		(*result).color = sceneBuffer[hitModel & ~BVH_LEAF].color;
+		(*result).transmit = 0.;
 		if(TRACK_HIT_MODEL){
 			hitModelIndex = hitModel & ~BVH_LEAF;
 		}
 	}
 }
 
-//the static models through the BVH, then the dynamic models one by one, then the sky (the last model) when nothing was hit.
-//The models are in this order in sceneBuffer, see Scene.ts
+/*
+the closest hit, like traceClosest, but a surface that lets light through (the curtains, see Scene.SPONZA_TRANSMISSION)
+is passed with its chance of getTransmitRandom: the ray goes on behind it, and transmission gets its albedo. So that
+part of the light goes through it, in its color, and the rest is reflected by it as before. The callers multiply the
+light of the path with transmission. Its own loop instead of a second traceClosest, so the shaders keep 1 call site of
+it (see sampleRay in pathTrace.wgsl). The distance is from ro, through the surfaces that were passed
+ */
 fn traceRay(ro: vec3<f32>, rd: vec3<f32>) -> HitResult {
+	var origin = ro;
+	var travelled = 0.;
+	var transmission = vec3(1.);
+	var passes = 0u;
+	loop {
+		var result = traceClosest(origin, rd);
+		if(result.transmit > 0. && passes < TRANSMIT_PASSES_MAX){
+			//just behind the surface, the MIN_DIST of the hit tests keeps it from being hit again
+			let step = result.distance + MIN_DIST;
+			if(getTransmitRandom(origin + rd * result.distance, rd) < result.transmit){
+				transmission *= getSurfaceTransmission(result.color);
+				origin += rd * step;
+				travelled += step;
+				passes++;
+				continue;
+			}
+		}
+		result.distance += travelled;
+		result.transmission = transmission;
+		return result;
+	}
+}
+
+//the static models through the BVH, then the dynamic models one by one, then the sky (the last model) when nothing was hit.
+//The models are in this order in sceneBuffer, see Scene.ts. Every surface stops the ray, see traceRay
+fn traceClosest(ro: vec3<f32>, rd: vec3<f32>) -> HitResult {
 	var result: HitResult;
 	result.distance = MAX_DIST;
 	let bvhModelCount = u32(uniforms.bvhModelCount);
@@ -538,8 +603,9 @@ fn traceRay(ro: vec3<f32>, rd: vec3<f32>) -> HitResult {
 	return result;
 }
 
-//true when a static or dynamic model is in the way, so the ray doesn't reach the sky. Stops at the first hit, in any order
-fn isOccluded(ro: vec3<f32>, rd: vec3<f32>) -> bool {
+//the part of the light of the sky that reaches ro along rd: 0 when a static or dynamic model is in the way, the albedo of
+//the curtains it passes through else (see traceRay). Stops at the first surface that stops it, in any order
+fn getShadowTransmission(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
 	let bvhModelCount = u32(uniforms.bvhModelCount);
 	if(bvhModelCount > 0u) {
 		let invRd = getInverseDirection(rd);
@@ -553,7 +619,7 @@ fn isOccluded(ro: vec3<f32>, rd: vec3<f32>) -> bool {
 			let tA = intersectAABB(roInvRd, invRd, node.aMin, node.aMax);
 			let tB = intersectAABB(roInvRd, invRd, node.bMin, node.bMax);
 			if(getLeafDistance(tA, node.a) < MAX_DIST || getLeafDistance(tB, node.b) < MAX_DIST) {
-				return true;
+				return vec3(0.);
 			}
 			let visitA = getNodeDistance(tA, node.a) < MAX_DIST;
 			let visitB = getNodeDistance(tB, node.b) < MAX_DIST;
@@ -576,10 +642,25 @@ fn isOccluded(ro: vec3<f32>, rd: vec3<f32>) -> bool {
 	}
 
 	let skyIndex = u32(uniforms.modelCount) - 1u;
+	var transmission = vec3(1.);
 	for(var i = bvhModelCount; i < skyIndex; i++) {
-		if(getModelHit(ro, rd, i, MAX_DIST).w < MAX_DIST) {
-			return true;
+		//a mesh can be passed: then the ray goes on behind the hit, in that mesh. Any other hit stops it
+		var origin = ro;
+		for(var passes = 0u; passes <= TRANSMIT_PASSES_MAX; passes++) {
+			let hit = getModelHit(origin, rd, i, MAX_DIST);
+			if(hit.w == MAX_DIST) {
+				break;
+			}
+			if(u32(sceneBuffer[i].primitiveType) != PRIMITIVE_MESH || passes == TRANSMIT_PASSES_MAX) {
+				return vec3(0.);
+			}
+			let albedo = getMeshTriangleAlbedo(meshHitTriangle);
+			if(getTransmitRandom(origin + rd * hit.w, rd) >= albedo.a) {
+				return vec3(0.);
+			}
+			transmission *= getSurfaceTransmission(sceneBuffer[i].color * albedo.rgb);
+			origin += rd * (hit.w + MIN_DIST);
 		}
 	}
-	return false;
+	return transmission;
 }

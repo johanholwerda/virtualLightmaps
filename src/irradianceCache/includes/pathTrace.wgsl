@@ -47,10 +47,15 @@ fn sampleSunDirection(r: vec2<f32>) -> vec3<f32> {
 	return normalize((t * cos(phi) + b * sin(phi)) * sinTheta + l * cosTheta);
 }
 
-//towards a random point on the sun disc, so the shadows get a penumbra when averaged
-fn getShadow(p:vec3<f32>, n: vec3<f32>, r: vec2<f32>) -> f32 {
+//towards a random point on the sun disc, so the shadows get a penumbra when averaged. Colored by the curtains the sun
+//shines through, see getShadowTransmission
+fn getShadow(p:vec3<f32>, n: vec3<f32>, r: vec2<f32>) -> vec3<f32> {
 	let l = sampleSunDirection(r);
-	return select(max(dot(n, l), 0.), 0., isOccluded(p, l));
+	let cosine = max(dot(n, l), 0.);
+	if(cosine == 0.){
+		return vec3(0.);
+	}
+	return cosine * getShadowTransmission(p, l);
 }
 
 fn cosWeightedRandomHemisphereDirection(n: vec3<f32>, r:vec2<f32>) -> vec3<f32> {
@@ -76,6 +81,8 @@ fn sampleRay(ro0: vec3<f32>, rd0: vec3<f32>, rayIndex: u32) -> vec3<f32> {
 	for (var i = 0; i < uniforms.bounceCount; i++) {
 		let hit = traceRay(ro + rd * MIN_DIST, rd);
 		let hitPoint = ro + rd * hit.distance;
+		//the curtains it passed through
+		col *= hit.transmission;
 		if (isSky(hitPoint)) {
 			return col * hit.color;
 		}

@@ -38,14 +38,23 @@ const SPONZA_SCALE = 1.25;
 //their textures they would be solid quads, so they are left out
 const SPONZA_STONE = new Vector3(.8, .8, .8);
 const SPONZA_COLORS: {[material: number]: Vector3} = {
-  //the curtains, between the arches of the first floor
+  //the banners, draped between the columns of the first floor
   14: new Vector3(.1, .7, .15),
   15: new Vector3(.1, .25, .85),
   16: new Vector3(.85, .1, .08),
-  //the banners, on the first floor
+  //the curtains, in the arches of the ground floor
   17: new Vector3(.1, .25, .85),
   18: new Vector3(.85, .1, .08),
   19: new Vector3(.1, .7, .15),
+};
+//the chance a ray passes through a surface, see traceRay in rayTraceScene.wgsl: the curtains let through half of
+//the light, in their color. They are drawn opaque. A curtain is a thin closed solid, so a ray passes 2 surfaces: the
+//chance per surface is the root of CURTAIN_TRANSMISSION, and the shader tints by the root of the albedo per surface
+const CURTAIN_TRANSMISSION = .5;
+const SPONZA_TRANSMISSION: {[material: number]: number} = {
+  17: Math.sqrt(CURTAIN_TRANSMISSION),
+  18: Math.sqrt(CURTAIN_TRANSMISSION),
+  19: Math.sqrt(CURTAIN_TRANSMISSION),
 };
 
 /*
@@ -330,7 +339,7 @@ export default class Scene {
     const geometry = new GLBGeometry(this.sponzaLoader.data, material => material.alphaMode == 'MASK' || material.alphaMode == 'BLEND');
     const materialColors = geometry.materials.map((_, i) => {
       const color = SPONZA_COLORS[i] ?? SPONZA_STONE;
-      return LightmapMesh.packColor(color.x, color.y, color.z);
+      return LightmapMesh.packColor(color.x, color.y, color.z, SPONZA_TRANSMISSION[i] ?? 0);
     });
     const colors = geometry.triangleMaterials.map(material => materialColors[material]);
     this.mesh = new LightmapMesh(geometry.positions, geometry.normals, geometry.uvs, geometry.indices, colors);

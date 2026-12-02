@@ -261,6 +261,9 @@ fn getIndirectPathSum(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>, sampleCount: 
 		let hit = traceRay(ro + rd * MIN_DIST, rd);
 		let hitPoint = ro + rd * hit.distance;
 		let sky = isSky(hitPoint);
+		//the curtains it passed through, also on the way to the sky or the sun
+		col *= hit.transmission;
+		feedCol *= hit.transmission;
 		var ended = true;
 		//the light the path ends in
 		var light = vec3(0.);

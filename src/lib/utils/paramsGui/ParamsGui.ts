@@ -15,7 +15,7 @@ import {
   guiCreateVector3Field,
   GUI_MIN_WIDTH
 } from "./SimpleGui";
-import { guiCreateProfilerToggle, guiCreateStats, guiCreateUncappedToggle } from "./SimpleGuiStats";
+import { guiCreateProfileToggle, guiCreateStats } from "./SimpleGuiStats";
 import IDestructible from "../../renderer/core/IDestructible";
 import { addSaveLoadButtons } from "./SimpleGuiLoadSave";
 
@@ -60,8 +60,7 @@ export default class ParamsGui implements IDestructible {
       // Stats belong to the main gui only, so secondary panels don't repeat them.
       if (this.addStats && !document.querySelector('.gui-stats-row')) {
         const stats = guiCreateStats(gui);
-        guiCreateProfilerToggle(stats);
-        guiCreateUncappedToggle(stats);
+        guiCreateProfileToggle(stats);
       }
     }
 

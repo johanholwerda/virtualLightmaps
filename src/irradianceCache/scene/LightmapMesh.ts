@@ -21,7 +21,8 @@ A triangle mesh with lightmap UVs, for the ray tracer of rayTraceScene.wgsl and 
 -a chart has its own scale, from its area in m and in UV: an unwrap where the islands have a different texel density
  still gets the same texels per m everywhere. Every vertex of a triangle gets its position in the chart in local units,
  so the shader only needs the barycentrics: chart coordinate = uv * scale - the corner of the chart
--every triangle has an albedo, so a mesh of many materials can be one model (see getMeshTriangleColor)
+-every triangle has an albedo, so a mesh of many materials can be one model, and a chance that a ray passes through it
+ (see getMeshTriangleAlbedo)
 meshBuffer, in vec4s: a header (node offset, triangle offset, chart offset, triangle count), the BVH nodes (2 each:
 min + left child or first triangle, max + triangle count, 0 for an inner node), the triangles in BVH order (see
 getMeshTriangle) and the chart sizes
@@ -44,7 +45,8 @@ export default class LightmapMesh {
   private indices: Uint32Array;
   //per triangle
   private charts: Uint32Array;
-  //per triangle, the albedo as rgba8 unorm (r in the low byte), multiplied with the color of the model
+  //per triangle, the albedo as rgba8 unorm (r in the low byte), multiplied with the color of the model, and in a the
+  //chance a ray passes through it. See packColor
   private colors: Uint32Array | null;
   //per triangle corner, in local units
   private chartCoords: Float32Array;
@@ -80,10 +82,11 @@ export default class LightmapMesh {
     if(this.bvhDepth - 1 > MESH_STACK_SIZE) LogGL.error('LightmapMesh: the BVH is deeper than the traversal stack of traceMesh');
   }
 
-  //rgb in 0 to 1 as a color of the constructor, see getMeshTriangleColor in rayTraceScene.wgsl
-  public static packColor(r: number, g: number, b: number): number {
+  //the albedo (rgb in 0 to 1) and the chance a ray passes through the triangle (transmission, 0 for an opaque one) as a
+  //color of the constructor, see getMeshTriangleAlbedo and traceRay in rayTraceScene.wgsl
+  public static packColor(r: number, g: number, b: number, transmission = 0): number {
     const byte = (v: number) => Math.round(Math.min(Math.max(v, 0), 1) * 255);
-    return (byte(r) | (byte(g) << 8) | (byte(b) << 16) | (255 << 24)) >>> 0;
+    return (byte(r) | (byte(g) << 8) | (byte(b) << 16) | (byte(transmission) << 24)) >>> 0;
   }
 
   //from the export of UnitySystem: aPos, aNormal and aUV0 of the first mesh
@@ -394,7 +397,8 @@ export default class LightmapMesh {
       f.set(this.chartCoords.subarray(t * 6, t * 6 + 4), o + 12);
       f.set(this.chartCoords.subarray(t * 6 + 4, t * 6 + 6), o + 16);
       u[o + 18] = normal(2);
-      u[o + 19] = this.colors ? this.colors[t] : 0xffffffff;
+      //white and opaque without colors
+      u[o + 19] = this.colors ? this.colors[t] : 0x00ffffff;
     }
 
     for(let c = 0; c < this.chartCount; c++){

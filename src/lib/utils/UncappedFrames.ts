@@ -1,7 +1,7 @@
 /*
  Lets requestAnimationFrame run without vsync, to see how many fps an example could reach. install() patches
  requestAnimationFrame for the whole page, so neither the renderer nor the examples change; setEnabled() switches
- between the native rAF and the uncapped loop (the checkbox next to the fps counter, or ?uncapped in the url).
+ between the native rAF and the uncapped loop (the profile checkbox next to the fps counter, or ?uncapped in the url).
 
  When uncapped, a frame starts as soon as the gpu has finished the frame before the previous one, so one frame can be
  in flight while the cpu encodes the next (like a normal rAF loop), but frames never pile up. All callbacks requested
@@ -39,12 +39,15 @@ export default class UncappedFrames {
     UncappedFrames.nativeRequest = window.requestAnimationFrame.bind(window);
     UncappedFrames.nativeCancel = window.cancelAnimationFrame.bind(window);
 
-    const requestDevice = GPUAdapter.prototype.requestDevice;
-    GPUAdapter.prototype.requestDevice = async function (this: GPUAdapter, descriptor?: GPUDeviceDescriptor) {
-      const device = await requestDevice.call(this, descriptor);
-      UncappedFrames.device = device;
-      return device;
-    };
+    //without WebGPU (e.g. Firefox Android) GPUAdapter doesn't exist; the renderer then shows its "not supported" message
+    if (typeof GPUAdapter !== 'undefined') {
+      const requestDevice = GPUAdapter.prototype.requestDevice;
+      GPUAdapter.prototype.requestDevice = async function (this: GPUAdapter, descriptor?: GPUDeviceDescriptor) {
+        const device = await requestDevice.call(this, descriptor);
+        UncappedFrames.device = device;
+        return device;
+      };
+    }
 
     //a macrotask, so input, timers and rendering still get a turn between frames
     UncappedFrames.channel = new MessageChannel();
