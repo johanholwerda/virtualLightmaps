@@ -622,9 +622,8 @@ loop over the paths.
 The threads of a wave wait at the end of a loop on the ones that are still in it. Most paths end at their first hit, in
 the cache, so in the loop over the bounces all of them waited on the few that go on. Here a thread whose path ended
 starts on its next path in the same step, while the others bounce.
-The sun ray of a hit is a step of the loop too, a traceRay to the sky instead of isOccluded: that takes more steps
-through the BVH as it doesn't stop at the first hit, but nothing waits on it.
-This is the only traceRay call site, like sampleRay: use the one or the other in a shader.
+The sun ray of a hit is a step of the loop too, a traceRay with anyHit, so nothing waits on it.
+Keep this the only traceRay call site of the loop, like sampleRay: use the one or the other in a shader.
 
 A path ends at the first hit that the tiles of the cells have lighting for (getCachedLighting). Where they have none:
 -without the feed (rayFeedPaths 0) it goes on like sampleRay, for up to bounceCount bounces
@@ -658,7 +657,7 @@ fn getIndirectPathSum(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>, first: u32, s
 	var feedCol = vec3(1.);
 
 	loop {
-		let hit = traceRay(ro + rd * MIN_DIST, rd);
+		let hit = traceRay(ro + rd * MIN_DIST, rd, sunRay);
 		let hitPoint = ro + rd * hit.distance;
 		let sky = isSky(hitPoint);
 		//the curtains it passed through, also on the way to the sky or the sun

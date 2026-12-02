@@ -79,7 +79,7 @@ fn sampleRay(ro0: vec3<f32>, rd0: vec3<f32>, rayIndex: u32) -> vec3<f32> {
 	var rd = rd0;
 
 	for (var i = 0; i < uniforms.bounceCount; i++) {
-		let hit = traceRay(ro + rd * MIN_DIST, rd);
+		let hit = traceRay(ro + rd * MIN_DIST, rd, false);
 		let hitPoint = ro + rd * hit.distance;
 		//the curtains it passed through
 		col *= hit.transmission;

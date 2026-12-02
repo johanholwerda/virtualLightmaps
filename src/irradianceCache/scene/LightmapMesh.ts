@@ -3,12 +3,14 @@ import LogGL from "webGPU-framework/renderer/core/LogGL";
 
 //the triangles a leaf of the BVH holds at most
 const LEAF_SIZE = 4;
-//the bins of the SAH split per axis
-const BIN_COUNT = 12;
+//the bins of the SAH split per axis. 32 instead of 12 made updateVirtualLightmap 1.03x faster in Sponza (Chrome, D3D12)
+const BIN_COUNT = 32;
 //the entries of the traversal stack of traceMesh in rayTraceScene.wgsl, the BVH can be 1 deeper
 export const MESH_STACK_SIZE = 32;
 //vec4s per triangle in meshBuffer, see getMeshTriangle in rayTraceScene.wgsl
 const TRIANGLE_VEC4S = 5;
+//MESH_TRANSMIT_FLAG of rayTraceScene.wgsl, in the chart of a triangle that lets light through
+const MESH_TRANSMIT_FLAG = 0x80000000;
 
 /*
 A triangle mesh with lightmap UVs, for the ray tracer of rayTraceScene.wgsl and the virtual lightmap.
@@ -391,7 +393,10 @@ export default class LightmapMesh {
       for(let k = 0; k < 3; k++){
         f.set(p.subarray(v[k] * 3, v[k] * 3 + 3), o + k * 4);
       }
-      u[o + 3] = this.charts[t];
+      //a triangle a ray can pass through is flagged in its chart (MESH_TRANSMIT_FLAG of rayTraceScene.wgsl), so the
+      //traversal sees it in the vec4 of the hit test
+      const transmissive = this.colors !== null && (this.colors[t] >>> 24) != 0;
+      u[o + 3] = (this.charts[t] | (transmissive ? MESH_TRANSMIT_FLAG : 0)) >>> 0;
       u[o + 7] = normal(0);
       u[o + 11] = normal(1);
       f.set(this.chartCoords.subarray(t * 6, t * 6 + 4), o + 12);

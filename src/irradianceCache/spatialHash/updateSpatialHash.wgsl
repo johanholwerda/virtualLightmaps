@@ -258,7 +258,7 @@ fn getIndirectPathSum(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>, sampleCount: 
 	var feedCol = vec3(1.);
 
 	loop {
-		let hit = traceRay(ro + rd * MIN_DIST, rd);
+		let hit = traceRay(ro + rd * MIN_DIST, rd, sunRay);
 		let hitPoint = ro + rd * hit.distance;
 		let sky = isSky(hitPoint);
 		//the curtains it passed through, also on the way to the sky or the sun

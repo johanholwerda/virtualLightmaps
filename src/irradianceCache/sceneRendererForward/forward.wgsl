@@ -74,7 +74,7 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
 	let i = input.modelIndex;
 
 	//hit is retrieved analytically to prevent a mismatch between triangles and analytical primitives
-	let hit = getModelHit(ro, rd, i, MAX_DIST);
+	let hit = getModelHit(ro, rd, i, MAX_DIST, false);
 	let p = ro + rd * hit.w;
 
 //	let c = getColor(ro, rd, input.color, p, n);
