@@ -6,9 +6,10 @@ import ShaderBase from "webGPU-framework/renderer/material/ShaderBase";
 import LogGL from "webGPU-framework/renderer/core/LogGL";
 import ModelBVH from "./ModelBVH";
 import BlueNoiseTexture2D16Bits from "webGPU-framework/utils/texture/BlueNoiseTexture2D16Bits";
-import ArrayBufferLoader from "webGPU-framework/utils/loaders/ArrayBufferLoader";
 import LightmapMesh from "./LightmapMesh";
 import GLBGeometry from "./GLBGeometry";
+import GLBLoader from "./GLBLoader";
+import NormalMaps from "./NormalMaps";
 import Ray from "webGPU-framework/renderer/math/Ray";
 
 export enum PrimitiveType {
@@ -33,9 +34,9 @@ export const NOON_SUN_DIRECTION = new Vector3(.35, 1, .12).normalize();
 
 //the export of Crytek Sponza scales its cm by .008. 1.25 more makes them m
 const SPONZA_SCALE = 1.25;
-//the albedo of the materials of Sponza (by their index in the .glb), the textures are not used yet. The stone is almost
-//white, the curtains and the banners bright. The materials of the plants and the chains are alpha masked: without
-//their textures they would be solid quads, so they are left out
+//the albedo of the materials of Sponza (by their index in the .glb), the color textures are not used yet (the normal
+//maps are, see NormalMaps). The stone is almost white, the curtains and the banners bright. The materials of the plants
+//and the chains are alpha masked: without their textures they would be solid quads, so they are left out
 const SPONZA_STONE = new Vector3(.8, .8, .8);
 const SPONZA_COLORS: {[material: number]: Vector3} = {
   //the banners, draped between the columns of the first floor
@@ -56,6 +57,8 @@ const SPONZA_TRANSMISSION: {[material: number]: number} = {
   18: Math.sqrt(CURTAIN_TRANSMISSION),
   19: Math.sqrt(CURTAIN_TRANSMISSION),
 };
+//the materials of Sponza that are left out, see SPONZA_COLORS
+const skipSponzaMaterial = (material: any) => material.alphaMode == 'MASK' || material.alphaMode == 'BLEND';
 
 /*
 Crytek Sponza: a single MESH model of about 230k triangles with an albedo per triangle (see LightmapMesh), and a
@@ -102,7 +105,9 @@ export default class Scene {
   //the triangle mesh of the MESH models, see LightmapMesh
   public meshBuffer!:GPUBuffer;
   public mesh!:LightmapMesh;
-  private sponzaLoader: ArrayBufferLoader;
+  //the normal maps of the mesh, for the shading normal of the raster: see forwardMesh.wgsl
+  public normalMaps:NormalMaps;
+  private sponzaLoader: GLBLoader;
   public readonly instanceOffsets: number[] = [];
   public readonly instanceCounts: number[] = [];
   //the sky is a single instance after all types
@@ -123,8 +128,12 @@ export default class Scene {
   constructor(renderer:Renderer, preloader:WebGPUPreLoader){
     this.renderer = renderer;
     this.blueNoise = new BlueNoiseTexture2D16Bits(renderer, preloader);
-    //the geometry only, its UVs (of the textures) are the lightmap UVs: see LightmapMesh.createCharts
-    this.sponzaLoader = new ArrayBufferLoader(preloader, import('../data/sponza-palace/source/scene.glb?url'));
+    //the geometry and the normal maps of the materials that are used. Its UVs (of the textures) are the lightmap UVs too:
+    //see LightmapMesh.createCharts
+    this.sponzaLoader = new GLBLoader(preloader, import('../data/sponza-palace/source/scene.glb?url'), json =>
+      (json.materials ?? []).filter((material: any) => material.normalTexture && !skipSponzaMaterial(material))
+        .map((material: any) => json.textures[material.normalTexture.index].source));
+    this.normalMaps = new NormalMaps(renderer);
   }
 
   public init() {
@@ -336,13 +345,15 @@ export default class Scene {
   //Sponza from its .glb, at its place in it (in m, see SPONZA_SCALE): its floor is at about 0 and its courtyard, open to
   //the sky, goes from about -10.5 to 7 in x and -2 to 1 in z. Its roof is at about 13 m. Sets the sky radius
   private createSponza(){
-    const geometry = new GLBGeometry(this.sponzaLoader.data, material => material.alphaMode == 'MASK' || material.alphaMode == 'BLEND');
+    const geometry = new GLBGeometry(this.sponzaLoader.data, skipSponzaMaterial);
     const materialColors = geometry.materials.map((_, i) => {
       const color = SPONZA_COLORS[i] ?? SPONZA_STONE;
       return LightmapMesh.packColor(color.x, color.y, color.z, SPONZA_TRANSMISSION[i] ?? 0);
     });
     const colors = geometry.triangleMaterials.map(material => materialColors[material]);
     this.mesh = new LightmapMesh(geometry.positions, geometry.normals, geometry.uvs, geometry.indices, colors);
+    this.normalMaps.init(geometry, this.sponzaLoader.images);
+    if(LogGL.ENABLED) LogGL.log('scene: normal maps', this.normalMaps.layerCount, 'on', this.normalMaps.mappedTriangles, 'of', this.mesh.triangleCount, 'triangles');
 
     const center = this.mesh.sourceCenter.clone().multiplyScalar(SPONZA_SCALE);
     const scale = this.mesh.sourceScale * SPONZA_SCALE;

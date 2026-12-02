@@ -8,8 +8,9 @@ struct VertexOutput {
   @location(0) uv : vec2<f32>,
 }
 
-//the packed normalDepth target of the gBuffer, see includes/gBuffer.wgsl
+//the packed normalDepth target of the gBuffer, or with SHADING_NORMAL its shadingNormal target. See includes/gBuffer.wgsl
 @group(0) @binding(0) var texture: texture_2d<u32>;
+override SHADING_NORMAL: bool = false;
 
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
@@ -21,6 +22,12 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-  let normal = loadNormalDepth(texture, vec2<u32>(input.position.xy)).xyz;
+  let coord = vec2<u32>(input.position.xy);
+  var normal: vec3<f32>;
+  if(SHADING_NORMAL){
+    normal = loadShadingNormal(texture, coord);
+  }else{
+    normal = loadNormalDepth(texture, coord).xyz;
+  }
   return vec4(normal * .5 + .5, 1.);
 }

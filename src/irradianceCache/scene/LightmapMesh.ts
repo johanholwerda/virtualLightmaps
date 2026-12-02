@@ -552,8 +552,8 @@ export default class LightmapMesh {
     }
   }
 
-  //octahedral, 2 x 16 bit snorm like pack2x16snorm. See meshDecodeNormal in rayTraceScene.wgsl
-  private packNormal(x: number, y: number, z: number): number {
+  //a unit vector octahedral, 2 x 16 bit snorm like pack2x16snorm. See meshDecodeNormal in rayTraceScene.wgsl
+  public static packNormal(x: number, y: number, z: number): number {
     const s = Math.abs(x) + Math.abs(y) + Math.abs(z) || 1;
     let u = x / s, v = y / s;
     if(z < 0){
@@ -656,7 +656,7 @@ export default class LightmapMesh {
       const so = (shadeOffset + t * SHADE_VEC4S) * 4;
       const normal = (k: number) => {
         const v = idx[t * 3 + k] * 3;
-        return this.packNormal(nm[v], nm[v + 1], nm[v + 2]);
+        return LightmapMesh.packNormal(nm[v], nm[v + 1], nm[v + 2]);
       };
       f.set(this.chartCoords.subarray(t * 6, t * 6 + 6), so);
       //white and opaque without colors

@@ -27,6 +27,18 @@ fn loadNormalDepth(normalDepthTexture: texture_2d<u32>, coord: vec2<u32>) -> vec
 	return unpackNormalDepth(textureLoad(normalDepthTexture, coord, 0).xy);
 }
 
+//the shadingNormal target of the gBuffer is r32uint: the world normal with the normal map of a mesh (see
+//forwardMesh.wgsl), octahedral in 2x16 snorm like the one of normalDepth. That one is the smooth normal, for what has to
+//be the same over a surface (the level of the texels, see getLevel in virtualLightmap.wgsl). Without a normal map both
+//are the same
+fn packShadingNormal(normal: vec3<f32>) -> u32 {
+	return packSnorm2x16(encodeNormal(normal));
+}
+
+fn loadShadingNormal(shadingNormalTexture: texture_2d<u32>, coord: vec2<u32>) -> vec3<f32> {
+	return decodeNormal(unpackSnorm2x16(textureLoad(shadingNormalTexture, coord, 0).x));
+}
+
 //the model target of the gBuffer is r32uint: the index in sceneBuffer in the high 14 bits, the triangle of a mesh in the low
 //18 (0 for the analytic primitives), Sponza has about 230k. Scene.init checks that both fit
 const GBUFFER_TRIANGLE_BITS = 18u;

@@ -128,6 +128,8 @@ const STALE_BOUNCE = 4.;
 @group(0) @binding(5) var normalDepthTexture: texture_2d<u32>;
 @group(0) @binding(6) var modelTexture: texture_2d<u32>;
 @group(0) @binding(7) var<storage, read> sceneBuffer : array<Model>;
+//the normal with the normal maps that the paths of a cell start around, see includes/gBuffer.wgsl
+@group(0) @binding(8) var shadingNormalTexture: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read> bvhBuffer : array<BVHNode>;
 //per texel: the highest bid of the cells that sample it this frame, see claim_main. Its frame is also when the texel was
 //last sampled, see resetStaleTexel
@@ -618,7 +620,7 @@ fn getFeedTexel() -> u32 {
 /*
 the sum of the paths first, first + stride, first + 2 * stride.. of the sampleCount paths of getIndirectLighting: the paths
 of getIndirectPath of pathTrace.wgsl, but as 1 loop over the rays of all of them instead of a loop over the bounces in a
-loop over the paths.
+loop over the paths. Around the shading normal ns from the surface of n, like getShadedLighting.
 The threads of a wave wait at the end of a loop on the ones that are still in it. Most paths end at their first hit, in
 the cache, so in the loop over the bounces all of them waited on the few that go on. Here a thread whose path ended
 starts on its next path in the same step, while the others bounce.
@@ -639,7 +641,7 @@ A path ends at the first hit that the tiles of the cells have lighting for (getC
  So the light of a surface that neither the camera nor a surface in view sees is its sun light only, the rest has all
  its bounces: a feed texel is fed by paths that end in the other texels, over the frames
  */
-fn getIndirectPathSum(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>, first: u32, stride: u32, sampleCount: u32) -> vec3<f32>{
+fn getIndirectPathSum(p: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, seed: vec2<u32>, first: u32, stride: u32, sampleCount: u32) -> vec3<f32>{
 	var sum = vec3(0.);
 	if(first >= sampleCount || uniforms.bounceCount <= 0){
 		return sum;
@@ -647,7 +649,7 @@ fn getIndirectPathSum(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>, first: u32, s
 	let sunColor = uniforms.directionalColor * uniforms.directionalBrightness;
 	var i = first;
 	var ro = p + n * MIN_DIST;
-	var rd = getIndirectDirection(n, seed, i, sampleCount);
+	var rd = getShadedDirection(n, ns, seed, i, sampleCount);
 	var col = vec3(1.);
 	var bounce = 0;
 	//the ray is the sun ray of the last hit of the path
@@ -746,7 +748,7 @@ fn getIndirectPathSum(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>, first: u32, s
 				break;
 			}
 			ro = p + n * MIN_DIST;
-			rd = getIndirectDirection(n, seed, i, sampleCount);
+			rd = getShadedDirection(n, ns, seed, i, sampleCount);
 			col = vec3(1.);
 			bounce = 0;
 			sunRay = false;
@@ -761,7 +763,10 @@ struct CellPoint {
 	valid : bool,
 	coord : vec2<u32>,
 	worldPosition : vec3<f32>,
+	//the smooth normal: the texels, and the surface the paths start from
 	n : vec3<f32>,
+	//with the normal maps: what the paths start around, see getShadedLighting in pathTrace.wgsl
+	shadingNormal : vec3<f32>,
 }
 
 fn getCellPoint(cellID: vec2<u32>) -> CellPoint {
@@ -777,6 +782,7 @@ fn getCellPoint(cellID: vec2<u32>) -> CellPoint {
 
 	let normalDepth = loadNormalDepth(normalDepthTexture, point.coord);
 	point.n = normalDepth.xyz;
+	point.shadingNormal = loadShadingNormal(shadingNormalTexture, point.coord);
 	let uv = (vec2<f32>(point.coord) + .5) / uniforms.resolution;
 	point.worldPosition = depthToPosition(normalDepth.w, uv * 2. - 1.);
 	//the sky gets no texels, it is drawn directly (see resolveVirtualLightmap.wgsl)
@@ -1108,8 +1114,8 @@ fn trace_main(
 		sampleNumber = getTexelSampleNumber(texelIndex, cellCountMax.count);
 		let group = GlobalInvocationID.x / TRACE_GROUP_SIZE;
 		feedRefreshing = f32(tileHash(group ^ tileHash(u32(uniforms.frame))) >> 8u) / 16777216. < uniforms.feedRefresh;
-		sum = getIndirectPathSum(point.worldPosition, point.n, seed, lane, lanes, uniforms.sampleCount);
-		sun = getSeededDirectSample(point.worldPosition, point.n, seed, lane, lanes);
+		sum = getIndirectPathSum(point.worldPosition, point.n, point.shadingNormal, seed, lane, lanes, uniforms.sampleCount);
+		sun = getSeededDirectSample(point.worldPosition, point.n, point.shadingNormal, seed, lane, lanes);
 	}
 	pathSums[localIndex] = sum;
 	sunSamples[localIndex] = sun;

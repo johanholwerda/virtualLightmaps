@@ -41,6 +41,8 @@ enum DrawMode {
   MODEL_ID,
   TRIANGLE_INDEX,
   GROUND_TRUTH,
+  //the normal with the normal maps, see packShadingNormal in includes/gBuffer.wgsl. Last, so the indices of the others stay
+  SHADING_NORMAL,
 }
 
 export default class IrradianceCacheDraw {
@@ -52,6 +54,7 @@ export default class IrradianceCacheDraw {
   private reprojectAndFill:ReprojectAndFill;
   private drawMode!: ParamSelect;
   private showNormalMaterial:VertexFragmentShader;
+  private showShadingNormalMaterial:VertexFragmentShader;
   private showModelMaterial:VertexFragmentShader;
   private showTriangleMaterial:VertexFragmentShader;
   private resolve!: Resolve;
@@ -84,9 +87,10 @@ export default class IrradianceCacheDraw {
     this.sceneRendererForward = new SceneRendererForward(this.renderer);
 
     //albedo, normalDepth packed into 8 bytes (see includes/gBuffer.wgsl). The depth is the analytic ray distance,
-    //the depth buffer can't replace it: that is the depth of the tessellated triangles. And the model index and triangle
-    //packed into an r32uint (see packModelTriangle), for the virtual lightmap
-    this.gBuffer = new RenderTexture(this.renderer, 1, 1, {scaleToCanvas: true, depth:true, formats: ['rgba8unorm', 'rg32uint', 'r32uint']});
+    //the depth buffer can't replace it: that is the depth of the tessellated triangles. The model index and triangle
+    //packed into an r32uint (see packModelTriangle), for the virtual lightmap. And the shading normal, with the normal
+    //maps (see packShadingNormal), for the rays of the virtual lightmap and groundTruth
+    this.gBuffer = new RenderTexture(this.renderer, 1, 1, {scaleToCanvas: true, depth:true, formats: ['rgba8unorm', 'rg32uint', 'r32uint', 'r32uint']});
 
     this.reprojectAndFill = new ReprojectAndFill(this.renderer);
 
@@ -108,6 +112,8 @@ export default class IrradianceCacheDraw {
     this.taa = new TAA(this.renderer);
 
     this.showNormalMaterial = new VertexFragmentShader(this.renderer, 'showNormal', showNormal, {includes: [normalPacking, gBufferPacking]});
+    this.showShadingNormalMaterial = new VertexFragmentShader(this.renderer, 'showShadingNormal', showNormal, {includes: [normalPacking, gBufferPacking]});
+    this.showShadingNormalMaterial.setConstant('SHADING_NORMAL', true);
     this.showModelMaterial = new VertexFragmentShader(this.renderer, 'showModel', showModel, {includes: [normalPacking, gBufferPacking]});
     this.showTriangleMaterial = new VertexFragmentShader(this.renderer, 'showTriangle', showTriangle, {includes: [normalPacking, gBufferPacking]});
 
@@ -127,7 +133,7 @@ export default class IrradianceCacheDraw {
     ];
     const paramGroup: ParamGroup = new ParamGroup('controls');
     //the order of DrawMode
-    const drawModeNames = ['octreeSplat', 'octreeResolve', 'octreeRayMarch', 'octreeDebug', 'spatialHash', 'virtualLightmap', 'reprojectAndFill', 'temporalAccumulation', 'temporalAccumulateHalfRes', 'albedo', 'normal', 'modelID', 'triangleIndex', 'groundTruth'];
+    const drawModeNames = ['octreeSplat', 'octreeResolve', 'octreeRayMarch', 'octreeDebug', 'spatialHash', 'virtualLightmap', 'reprojectAndFill', 'temporalAccumulation', 'temporalAccumulateHalfRes', 'albedo', 'normal', 'modelID', 'triangleIndex', 'groundTruth', 'shadingNormal'];
     this.drawMode = paramGroup.addParamSelect('drawMode', DrawMode.VIRTUAL_LIGHTMAP, drawModeNames);
     //one exposure for all the draw modes, the lighting is HDR
     paramGroup.addParamFloat('exposure', 1.5, 0, 3, { materials: paramGroupMaterials });
@@ -165,6 +171,14 @@ export default class IrradianceCacheDraw {
     const updateSky = () => this.dayCycle.setDaySky(skyColor.value.clone().multiplyScalar(skyBrightness.value));
     //blue noise instead of white noise for the first bounce and the sun sample, see getBlueNoise in pathTrace.wgsl
     pgRayTrace.addParamBool('blueNoise', true, { callback: (value) => this.scene.setBlueNoise(value) });
+    //the bumps of the normal maps of Sponza in the normal the rays of the virtual lightmap and groundTruth start around:
+    //0 none, 1 as they are. The lightmap starts over, its texels would keep the lighting of the other normals.
+    //groundTruth starts over at any param change
+    const setNormalMapStrength = (value: number) => {
+      this.sceneRendererForward.setNormalMapStrength(value);
+      this.virtualLightmap.resetLighting();
+    };
+    this.sceneRendererForward.setNormalMapStrength(pgRayTrace.addParamFloat('normalMapStrength', 1, 0, 2, { callback: setNormalMapStrength }).value);
 
     this.sceneRendererForward.init(this.scene);
     this.sceneEditor.init();
@@ -260,6 +274,8 @@ export default class IrradianceCacheDraw {
       this.renderer.blit(this.gBuffer.views[0], destination);
     }else if(drawMode == DrawMode.NORMAL){
       this.renderer.blit(this.gBuffer.views[1], destination, this.showNormalMaterial);
+    }else if(drawMode == DrawMode.SHADING_NORMAL){
+      this.renderer.blit(this.gBuffer.views[3], destination, this.showShadingNormalMaterial);
     }else if(drawMode == DrawMode.MODEL_ID){
       this.renderer.blit(this.gBuffer.views[2], destination, this.showModelMaterial);
     }else if(drawMode == DrawMode.TRIANGLE_INDEX){
@@ -280,7 +296,7 @@ export default class IrradianceCacheDraw {
   //either: that is in lightmap space, the reprojection with the camera would smear it
   private usesTAAPass(drawMode:DrawMode): boolean {
     if(drawMode == DrawMode.VIRTUAL_LIGHTMAP && this.virtualLightmap.showLightmap.value) return false;
-    return drawMode != DrawMode.OCTREE_DEBUG && drawMode != DrawMode.ALBEDO && drawMode != DrawMode.NORMAL && drawMode != DrawMode.MODEL_ID && drawMode != DrawMode.TRIANGLE_INDEX && drawMode != DrawMode.GROUND_TRUTH;
+    return drawMode != DrawMode.OCTREE_DEBUG && drawMode != DrawMode.ALBEDO && drawMode != DrawMode.NORMAL && drawMode != DrawMode.SHADING_NORMAL && drawMode != DrawMode.MODEL_ID && drawMode != DrawMode.TRIANGLE_INDEX && drawMode != DrawMode.GROUND_TRUTH;
   }
 
   private getOctreeDrawMode(drawMode:DrawMode): OctreeDrawMode | null {

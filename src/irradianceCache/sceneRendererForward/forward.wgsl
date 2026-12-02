@@ -41,6 +41,8 @@ struct FragmentOutput {
   //the index in sceneBuffer and the triangle of a mesh, packed by packModelTriangle (see includes/gBuffer.wgsl), for the
   //virtual lightmap: its texels are on the faces of the models and on the charts of the meshes, see getSurface in virtualLightmap.wgsl
   @location(2) modelTriangle : u32,
+  //see includes/gBuffer.wgsl. The primitives have no normal map, it is the normal of normalDepth
+  @location(3) shadingNormal : u32,
 }
 
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
@@ -86,5 +88,6 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
 	output.color = vec4(input.color, select(1., 0., i == u32(uniforms.modelCount) - 1u));
 	output.normalDepth = packNormalDepth(worldNormal, hit.w);
 	output.modelTriangle = packModelTriangle(i, 0u);
+	output.shadingNormal = packShadingNormal(worldNormal);
 	return output;
 }

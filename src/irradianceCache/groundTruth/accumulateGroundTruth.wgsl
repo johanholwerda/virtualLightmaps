@@ -29,6 +29,8 @@ struct Uniforms {
 @group(0) @binding(4) var<storage, read> bvhBuffer : array<BVHNode>;
 //alpha 0 is the sky
 @group(0) @binding(5) var albedoTexture: texture_2d<f32>;
+//the normal with the normal maps, which the paths start around: see includes/gBuffer.wgsl
+@group(0) @binding(6) var shadingNormalTexture: texture_2d<u32>;
 
 //no radiance cache, the paths go on until the sky, the sun or the bounce limit. See pathTrace.wgsl
 fn getCachedLighting(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
@@ -57,6 +59,7 @@ fn compute_main(
 	let uv = (vec2<f32>(coord) + .5) / uniforms.resolution;
 	let worldPosition = depthToPosition(normalDepth.w, uv * 2. - 1.);
 	//the lighting has no albedo, see getLighting in pathTrace.wgsl
-	let lighting = getLighting(worldPosition, normalDepth.xyz, coord, uniforms.sampleCount);
+	let shadingNormal = loadShadingNormal(shadingNormalTexture, coord);
+	let lighting = getShadedLighting(worldPosition, normalDepth.xyz, shadingNormal, coord, uniforms.sampleCount);
 	accumulationBuffer[index] += vec4(albedo.rgb * lighting, 1.);
 }

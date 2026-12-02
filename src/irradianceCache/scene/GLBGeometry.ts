@@ -26,21 +26,30 @@ const MODE_TRIANGLES = 4;
 /*
 The triangles of all the meshes of a .glb in one list, in the space of the scene: the transforms of the nodes are applied.
 Every triangle keeps the index of its glTF material. Only indexed or plain triangle lists with POSITION, NORMAL and
-TEXCOORD_0, no Draco or other compression
+TEXCOORD_0, no Draco or other compression. TANGENT is optional: the vertices of a primitive without it get a tangent of
+0, see tangents
  */
 export default class GLBGeometry {
   public positions: Float32Array;
   public normals: Float32Array;
   public uvs: Float32Array;
+  //the glTF TANGENT of every vertex in the space of the scene: xyz the tangent, w the handedness of the bitangent (1 or
+  //-1, cross(normal, tangent) * w). All 0 for the vertices of a primitive without TANGENT
+  public tangents: Float32Array;
   public indices: Uint32Array;
   //the glTF material of every triangle
   public triangleMaterials: Uint32Array;
   //the materials of the json, for their alphaMode and such
   public materials: any[];
+  //the json and the binary chunk of the .glb, for its images: see getImage
+  public readonly json: any;
+  private readonly bin: Uint8Array;
 
   //skipMaterial: the triangles of the materials it returns true for are left out
   constructor(glb: ArrayBuffer, skipMaterial: (material: any, index: number) => boolean = () => false) {
     const {json, bin} = GLBGeometry.parse(glb);
+    this.json = json;
+    this.bin = bin;
     this.materials = json.materials ?? [];
 
     const accessor = (index: number): { data: ArrayLike<number>, size: number, count: number } => {
@@ -91,6 +100,7 @@ export default class GLBGeometry {
     this.positions = new Float32Array(vertexCount * 3);
     this.normals = new Float32Array(vertexCount * 3);
     this.uvs = new Float32Array(vertexCount * 2);
+    this.tangents = new Float32Array(vertexCount * 4);
     this.indices = new Uint32Array(indexCount);
     this.triangleMaterials = new Uint32Array(indexCount / 3);
 
@@ -104,7 +114,10 @@ export default class GLBGeometry {
       const normal = accessor(attributes.NORMAL);
       const uv = accessor(attributes.TEXCOORD_0);
       if (uv.data instanceof Float32Array == false) throw new Error('GLBGeometry: only float TEXCOORD_0 is supported');
+      const tangent = attributes.TANGENT !== undefined ? accessor(attributes.TANGENT) : null;
+      if (tangent && tangent.data instanceof Float32Array == false) throw new Error('GLBGeometry: only float TANGENT is supported');
       const normalMatrix = getNormalMatrix(matrix);
+      const mirror = getDeterminantSign(matrix);
       const m = matrix, n = normalMatrix;
       for (let i = 0; i < position.count; i++) {
         const x = position.data[i * 3], y = position.data[i * 3 + 1], z = position.data[i * 3 + 2];
@@ -120,6 +133,20 @@ export default class GLBGeometry {
         this.normals[o] = tx / length;
         this.normals[o + 1] = ty / length;
         this.normals[o + 2] = tz / length;
+        if (tangent) {
+          //a direction along the surface: by the matrix itself, not the normal matrix. A mirroring node flips the
+          //bitangent, which is cross(normal, tangent) * w
+          const ax = tangent.data[i * 4], ay = tangent.data[i * 4 + 1], az = tangent.data[i * 4 + 2];
+          const bx = m[0] * ax + m[4] * ay + m[8] * az;
+          const by = m[1] * ax + m[5] * ay + m[9] * az;
+          const bz = m[2] * ax + m[6] * ay + m[10] * az;
+          const tangentLength = Math.hypot(bx, by, bz) || 1;
+          const t = (vertexOffset + i) * 4;
+          this.tangents[t] = bx / tangentLength;
+          this.tangents[t + 1] = by / tangentLength;
+          this.tangents[t + 2] = bz / tangentLength;
+          this.tangents[t + 3] = (tangent.data[i * 4 + 3] < 0 ? -1 : 1) * mirror;
+        }
       }
       this.uvs.set(uv.data as Float32Array, vertexOffset * 2);
 
@@ -137,7 +164,21 @@ export default class GLBGeometry {
     }
   }
 
-  private static parse(glb: ArrayBuffer): { json: any, bin: Uint8Array } {
+  //the encoded file of a glTF image (a png or a jpeg), for createImageBitmap. Only images in the binary chunk
+  public getImage(imageIndex: number): Blob {
+    return GLBGeometry.getImage(this.json, this.bin, imageIndex);
+  }
+
+  public static getImage(json: any, bin: Uint8Array, imageIndex: number): Blob {
+    const image = json.images[imageIndex];
+    if (image.bufferView === undefined) throw new Error('GLBGeometry: only images in the .glb are supported');
+    const view = json.bufferViews[image.bufferView];
+    const offset = bin.byteOffset + (view.byteOffset ?? 0);
+    return new Blob([bin.buffer.slice(offset, offset + view.byteLength) as ArrayBuffer], {type: image.mimeType});
+  }
+
+  //the json and the binary chunk
+  public static parse(glb: ArrayBuffer): { json: any, bin: Uint8Array } {
     const view = new DataView(glb);
     if (view.getUint32(0, true) != GLB_MAGIC) throw new Error('GLBGeometry: not a .glb');
     let json: any = null;
@@ -173,6 +214,12 @@ const multiply = (a: Float64Array, b: Float64Array) => {
   return r;
 };
 
+//the sign of the determinant of the upper 3x3: -1 for a matrix that mirrors
+const getDeterminantSign = (m: Float64Array): number => {
+  const a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6], g = m[8], h = m[9], i = m[10];
+  return Math.sign(a * (e * i - h * f) - d * (b * i - h * c) + g * (b * f - e * c)) || 1;
+};
+
 //matrix, or translation * rotation * scale
 const getNodeMatrix = (node: any): Float64Array => {
   if (node.matrix) return new Float64Array(node.matrix);
@@ -195,6 +242,6 @@ const getNormalMatrix = (m: Float64Array): Float64Array => {
   const c00 = e * i - h * f, c01 = -(b * i - h * c), c02 = b * f - e * c;
   const c10 = -(d * i - g * f), c11 = a * i - g * c, c12 = -(a * f - d * c);
   const c20 = d * h - g * e, c21 = -(a * h - g * b), c22 = a * e - d * b;
-  const sign = Math.sign(a * c00 + d * c01 + g * c02) || 1;
+  const sign = getDeterminantSign(m);
   return new Float64Array([c00, c10, c20, c01, c11, c21, c02, c12, c22].map(v => v * sign));
 };

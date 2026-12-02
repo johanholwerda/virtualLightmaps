@@ -38,6 +38,12 @@ export default class SceneRendererForward {
     this.material.setBuffer('modelIndicesByType', scene.modelIndicesByType);
     scene.bind(this.meshMaterial);
     this.meshMaterial.setBuffer('modelIndicesByType', scene.modelIndicesByType);
+    scene.normalMaps.bind(this.meshMaterial);
+  }
+
+  //0: the smooth normal, 1: the normal maps as they are. See getShadingNormal in forwardMesh.wgsl
+  public setNormalMapStrength(strength:number){
+    this.meshMaterial.setFloat('normalMapStrength', strength);
   }
 
   //one instanced draw per primitive type, each sorted front to back, then the sky.

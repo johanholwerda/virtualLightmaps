@@ -215,6 +215,12 @@ export default class VirtualLightmap {
     return this.resolveMaterial;
   }
 
+  //starts the lightmap over in the next update, for a change of the scene that the texels don't notice: they would keep
+  //the old lighting, and the resolved ones take no more samples
+  public resetLighting() {
+    this.reset = true;
+  }
+
   public init(paramGroup:ParamGroup, scene:Scene) {
     scene.bindSkyColor(this.resolveMaterial);
 
@@ -431,6 +437,7 @@ export default class VirtualLightmap {
       s.setVector2('resolution', gBuffer.size);
       s.setTexture('normalDepthTexture', gBuffer.views[1]);
       s.setTexture('modelTexture', gBuffer.views[2]);
+      s.setTexture('shadingNormalTexture', gBuffer.views[3]);
     });
     this.resolveMaterial.setFloat('traceCellsMax', traceCellsMax);
 

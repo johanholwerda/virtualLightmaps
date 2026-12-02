@@ -48,11 +48,13 @@ fn sampleSunDirection(r: vec2<f32>) -> vec3<f32> {
 }
 
 //towards a random point on the sun disc, so the shadows get a penumbra when averaged. Colored by the curtains the sun
-//shines through, see getShadowTransmission
-fn getShadow(p:vec3<f32>, n: vec3<f32>, r: vec2<f32>) -> vec3<f32> {
+//shines through, see getShadowTransmission.
+//n: the normal of the surface, ns: the shading normal (with a normal map, see packShadingNormal in gBuffer.wgsl) that
+//the cosine is of. A sun below the surface is behind it, whatever ns: the surface itself is in the way
+fn getShadow(p:vec3<f32>, n: vec3<f32>, ns: vec3<f32>, r: vec2<f32>) -> vec3<f32> {
 	let l = sampleSunDirection(r);
-	let cosine = max(dot(n, l), 0.);
-	if(cosine == 0.){
+	let cosine = max(dot(ns, l), 0.);
+	if(cosine == 0. || dot(n, l) <= 0.){
 		return vec3(0.);
 	}
 	return cosine * getShadowTransmission(p, l);
@@ -97,7 +99,7 @@ fn sampleRay(ro0: vec3<f32>, rd0: vec3<f32>, rayIndex: u32) -> vec3<f32> {
 
 		let r = hash43ff(vec4(ro, f32(rayIndex)));
 		if(r.z < uniforms.directionalProbability){
-			let directional = getShadow(ro + n * MIN_DIST, n, r.xy);
+			let directional = getShadow(ro + n * MIN_DIST, n, n, r.xy);
 			return col * directional * uniforms.directionalColor * uniforms.directionalBrightness;
 		}
 		rd = cosWeightedRandomHemisphereDirection(n, r.xy);
@@ -112,8 +114,15 @@ fn sampleRay(ro0: vec3<f32>, rd0: vec3<f32>, rayIndex: u32) -> vec3<f32> {
 //seed: the pixel the samples are for, its blue noise (see getBlueNoise). Only the first bounce and the sun sample use it,
 //the further bounces of sampleRay stay white noise: the more dimensions, the less the blue noise helps
 fn getLighting(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>, sampleCount: u32) -> vec3<f32>{
-	let indirect = getIndirectLighting(p, n, seed, sampleCount);
-	return combineLighting(indirect, getSeededDirectLighting(p, n, seed));
+	return getShadedLighting(p, n, n, seed, sampleCount);
+}
+
+//getLighting for the shading normal ns, with the bumps of a normal map (see packShadingNormal in gBuffer.wgsl): the
+//light arriving at p on a surface that faces ns. n: the normal of the surface, which the rays start from and which
+//the rays have to leave, see getShadedDirection and getShadow
+fn getShadedLighting(p: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, seed: vec2<u32>, sampleCount: u32) -> vec3<f32>{
+	let indirect = getIndirectLighting(p, n, ns, seed, sampleCount);
+	return combineLighting(indirect, getSeededDirectSample(p, n, ns, seed, 0u, 1u));
 }
 
 //the indirect and the direct part of getLighting together
@@ -123,33 +132,47 @@ fn combineLighting(indirect: vec3<f32>, direct: vec3<f32>) -> vec3<f32>{
 
 //the sun sample of getLighting, with the random numbers of the seed
 fn getSeededDirectLighting(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>) -> vec3<f32>{
-	return getSeededDirectSample(p, n, seed, 0u, 1u);
+	return getSeededDirectSample(p, n, n, seed, 0u, 1u);
 }
 
 //sun sample i of sampleCount per frame, each to another point on the sun disc: their average is the direct lighting.
-//On its own, so the samples of a point can be spread over threads, like getIndirectPath
-fn getSeededDirectSample(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>, i: u32, sampleCount: u32) -> vec3<f32>{
+//On its own, so the samples of a point can be spread over threads, like getIndirectPath. ns: the shading normal, see getShadedLighting
+fn getSeededDirectSample(p: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, seed: vec2<u32>, i: u32, sampleCount: u32) -> vec3<f32>{
 	let index = getSampleNumber() * sampleCount + i;
 	//~index: a seed that differs from the ones of the indirect samples
 	var rSun = hash32uf(vec3<u32>(seed, ~index));
 	if(BLUE_NOISE){
 		rSun = getBlueNoise(seed, index, 1u);
 	}
-	return getDirectLighting(p, n, rSun);
+	return getDirectLighting(p, n, ns, rSun);
 }
 
-//the paths of getLighting, the light that arrives at p after a bounce
-fn getIndirectLighting(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>, sampleCount: u32) -> vec3<f32>{
+//the paths of getShadedLighting, the light that arrives at p after a bounce
+fn getIndirectLighting(p: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, seed: vec2<u32>, sampleCount: u32) -> vec3<f32>{
 	var indirect = vec3(0.);
 	for(var i = 0u; i < sampleCount; i++){
-		indirect += getIndirectPath(p, n, seed, i, sampleCount);
+		indirect += getIndirectPath(p, n, ns, seed, i, sampleCount);
 	}
 	return indirect / f32(sampleCount);
 }
 
-//path i of the sampleCount paths of getIndirectLighting. On its own, so the paths of a point can be spread over threads
-fn getIndirectPath(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>, i: u32, sampleCount: u32) -> vec3<f32>{
-	return sampleRay(p + n * MIN_DIST, getIndirectDirection(n, seed, i, sampleCount), i);
+//path i of the sampleCount paths of getIndirectLighting. On its own, so the paths of a point can be spread over threads.
+//Around the shading normal ns, from the surface of n: see getShadedDirection
+fn getIndirectPath(p: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, seed: vec2<u32>, i: u32, sampleCount: u32) -> vec3<f32>{
+	return sampleRay(p + n * MIN_DIST, getShadedDirection(n, ns, seed, i, sampleCount), i);
+}
+
+/*
+the direction of the first ray of path i around the shading normal ns (see getShadedLighting), from the surface of n.
+A direction of the hemisphere of ns that goes into that surface is mirrored by it: the ray would hit the surface itself.
+The bump that faces ns doesn't see those directions, its neighbours on the surface are in the way. What it gets from
+there is their light, which with an albedo as high as that of Sponza is about the light of the mirrored direction: more
+like it than none. And cheaper: none was a loop over the paths to leave them out (about .5% of updateVirtualLightmap,
+within the noise of the benchmark). For ns = n nothing is mirrored
+ */
+fn getShadedDirection(n: vec3<f32>, ns: vec3<f32>, seed: vec2<u32>, i: u32, sampleCount: u32) -> vec3<f32>{
+	let rd = getIndirectDirection(ns, seed, i, sampleCount);
+	return rd - n * (2. * min(dot(rd, n), 0.));
 }
 
 //the direction of the first ray of path i
@@ -162,7 +185,8 @@ fn getIndirectDirection(n: vec3<f32>, seed: vec2<u32>, i: u32, sampleCount: u32)
 	return cosWeightedRandomHemisphereDirection(n, r);
 }
 
-//the sun sample of getLighting, the light that arrives at p from the sun. r: uniform random numbers, a point on the sun disc
-fn getDirectLighting(p: vec3<f32>, n: vec3<f32>, r: vec2<f32>) -> vec3<f32>{
-	return getShadow(p + n * MIN_DIST, n, r) * uniforms.directionalColor * uniforms.directionalBrightness;
+//the sun sample of getShadedLighting, the light that arrives at p from the sun. r: uniform random numbers, a point on the
+//sun disc
+fn getDirectLighting(p: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, r: vec2<f32>) -> vec3<f32>{
+	return getShadow(p + n * MIN_DIST, n, ns, r) * uniforms.directionalColor * uniforms.directionalBrightness;
 }

@@ -102,6 +102,7 @@ export default class GroundTruth {
     this.accumulateShader.setVector2('resolution', gBuffer.size);
     this.accumulateShader.setTexture('normalDepthTexture', gBuffer.views[1]);
     this.accumulateShader.setTexture('albedoTexture', gBuffer.views[0]);
+    this.accumulateShader.setTexture('shadingNormalTexture', gBuffer.views[3]);
 
     const countX = Math.ceil(gBuffer.width / this.workGroupSizeX);
     const countY = Math.ceil(gBuffer.height / this.workGroupSizeY);
