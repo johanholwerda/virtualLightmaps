@@ -282,6 +282,10 @@ export default class VirtualLightmap {
     //accumulationMax of the visibility of the sun, in samples (of traceLanes sun rays): a texel that holds them takes no
     //more while the light doesn't change. At most 255, the count has 8 bits. The resolve too, for its gather
     this.directAccumulationMax = pgShared.addParamInt('directAccumulationMax', 64, 4, 255, pgSharedParams);
+    //the visibility has texels at twice the resolution where it is mixed, at the edges of the shadows: the tiles of the
+    //level below, which only get a place there. The resolve reads the visibility a level finer, which is the texel of
+    //the level of the pixel where those have nothing. See getFineTexel in updateVirtualLightmap.wgsl
+    pgShared.addParamBool('refineVisibility', true, pgSharedParams);
     this.tileCountLog = pgShared.addLog('tiles: 0');
     pgShared.collapsed = true;
 
@@ -384,6 +388,8 @@ export default class VirtualLightmap {
     pgResolve.addParamBool('showTiles', false, pgResolveParams);
     //the pixels of texels that still take samples, that hold less than accumulationMax, in yellow
     pgResolve.addParamBool('showConverging', false, pgResolveParams);
+    //the pixels whose visibility is of a fine texel, at twice the resolution (see refineVisibility), in cyan
+    pgResolve.addParamBool('showFineVisibility', false, pgResolveParams);
     //only the feed (see rayFeedPaths), the rest unlit: the lighting of the feed texel of every pixel, more yellow the
     //less of rayFeedPaths paths it holds. Shows how much of the scene the rays have filled. What is in view stops
     //filling when the cells have lighting there: look at what was out of view before. See getFeedColor in

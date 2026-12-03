@@ -51,6 +51,10 @@ struct Uniforms {
 	//accumulationMax and ancestorWeight of the visibility, in samples: see getAccumulationMax
 	directAccumulationMax : f32,
 	visibilityAncestorWeight : f32,
+	//1: the visibility a level finer, see getVisibilityLevel
+	refineVisibility : f32,
+	//the pixels with a fine visibility texel in cyan, see getPixelVisibility
+	showFineVisibility : f32,
 }
 
 struct VertexInput {
@@ -317,6 +321,43 @@ fn getIndirectLevel(levelF: f32) -> f32 {
 }
 
 /*
+the level of the visibility of a pixel at levelF: with refineVisibility a level below it, the texels at twice the
+resolution. Those are only there where the visibility is mixed (see getFineTexel in updateVirtualLightmap.wgsl): where
+they have no samples the gather and combine fall back to the texels of the level above, the level of the pixel. So
+there it is that level, not blended with the one above it as without refineVisibility: where the visibility is not
+mixed those are the same
+ */
+fn getVisibilityLevel(levelF: f32) -> f32 {
+	return select(levelF, max(levelF - 1., 0.), uniforms.refineVisibility > .5);
+}
+
+//the visibility texel of the pixel at the level of the pixel, or its fine texel a level below when that has samples:
+//rgb and the samples it holds. For showConverging and showFineVisibility. fine: it is the fine texel
+struct PixelVisibility {
+	visibility : vec4<f32>,
+	fine : bool,
+}
+
+fn getPixelVisibility(surface: Surface, level: u32) -> PixelVisibility {
+	if(uniforms.refineVisibility > .5 && level > 0u){
+		let texel = getTexel(surface, level - 1u);
+		let tileIndex = findTile(surface.id, level - 1u, texel / TILE_SIZE);
+		if(tileIndex != TILE_NONE){
+			let v = unpackVisibility(texelExtraBuffer[getTexelExtraIndex(getTexelIndex(tileIndex, texel))]);
+			if(v.a > 0.){
+				return PixelVisibility(v, true);
+			}
+		}
+	}
+	let texel = getTexel(surface, level);
+	let tileIndex = findTile(surface.id, level, texel / TILE_SIZE);
+	if(tileIndex == TILE_NONE){
+		return PixelVisibility(vec4(0.), false);
+	}
+	return PixelVisibility(unpackVisibility(texelExtraBuffer[getTexelExtraIndex(getTexelIndex(tileIndex, texel))]), false);
+}
+
+/*
 with DIRECTIONAL_LIGHTMAP: the indirect light of a texel is for the smooth normal n of its surface, this is what it is
 for the shading normal ns, as a factor. 1 where they are the same.
 g: the gradient of the light of the texel over its luminance, see texelExtraBuffer in updateVirtualLightmap.wgsl. The
@@ -444,10 +485,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	if(uniforms.showFeedTiles > .5){
 		return vec4(getFeedColor(surface, albedo.xyz), 1.);
 	}
-	//the visibility of the sun at the level of the pixel, the indirect light at a coarser one (see getIndirectLevel). The
-	//same noise, so the stochastic levels of both pick the finer or the coarser one together
+	//the visibility of the sun at the level of the pixel or a finer one (see getVisibilityLevel), the indirect light at
+	//a coarser one (see getIndirectLevel). The same noise, so the stochastic levels of both pick the finer or the coarser
+	//one together
 	let noise = getNoise(coord);
-	let visibility = getLevelLighting(surface, levelF, noise, true).lighting;
+	let visibility = getLevelLighting(surface, getVisibilityLevel(levelF), noise, true).lighting;
 	let texelLighting = getLevelLighting(surface, getIndirectLevel(levelF), noise, false);
 	let lighting = texelLighting.lighting;
 	//no texel yet, only the case for a few frames after a reset or a disocclusion: the albedo with a dim light, like resolveSpatialHash.wgsl
@@ -485,15 +527,18 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 		let tileColor = vec3<f32>((vec3(tileHash(tile.x ^ tileHash(tile.y ^ tileHash(surface.id)))) >> vec3(0u, 8u, 16u)) & vec3(255u)) / 255.;
 		c = mix(c, tileColor * select(.7, 1., (texel.x + texel.y) % 2u == 0u), .5);
 	}
+	//the pixels whose visibility is of a fine texel, at twice the resolution (see getFineTexel in
+	//updateVirtualLightmap.wgsl), in cyan
+	if(uniforms.showFineVisibility > .5 && getPixelVisibility(surface, level).fine){
+		c = mix(c, vec3(0., 1., 1.), .5);
+	}
 	if(uniforms.showConverging > .5){
 		//the visibility texel of the pixel, and its indirect texel
-		let texel = getTexel(surface, level);
-		let tileIndex = findTile(surface.id, level, texel / TILE_SIZE);
+		let pixelVisibility = getPixelVisibility(surface, level).visibility;
 		let indirectLevel = u32(getIndirectLevel(levelF));
 		let indirectTexel = getTexel(surface, indirectLevel);
 		let indirectTile = findTile(surface.id, indirectLevel, indirectTexel / TILE_SIZE);
-		let visibilityConverging = tileIndex != TILE_NONE
-			&& unpackVisibility(texelExtraBuffer[getTexelExtraIndex(getTexelIndex(tileIndex, texel))]).a < uniforms.directAccumulationMax;
+		let visibilityConverging = pixelVisibility.a > 0. && pixelVisibility.a < uniforms.directAccumulationMax;
 		let indirectConverging = indirectTile != TILE_NONE
 			&& unpackLighting(lightingBuffer[getTexelIndex(indirectTile, indirectTexel)]).a < uniforms.accumulationMax;
 		if(visibilityConverging || indirectConverging){
