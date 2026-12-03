@@ -1,5 +1,6 @@
 //the surfaces, texels and tiles of the virtual lightmap, see VirtualLightmap.ts. Needs rayTraceScene.wgsl (Model),
-//sceneBuffer and uniforms.cameraPosition, pixelSize, texelsPerPixel, texelSizeMin, levelAngle and feedTexelSize
+//sceneBuffer and uniforms.cameraPosition, pixelSize, texelsPerPixel, texelSizeMin, levelAngle and feedTexelSize, and
+//for getSunLighting the uniforms of the sun
 
 //texels along the side of the lightmap, which is square
 override LIGHTMAP_SIZE: u32;
@@ -7,10 +8,11 @@ override LIGHTMAP_SIZE: u32;
 override TILE_COUNT: u32;
 //texels along the side of a tile
 override TILE_SIZE: u32;
-//true: a texel also holds how its light changes with the normal (gradientBuffer of updateVirtualLightmap.wgsl), the
-//paths of a cell start around the smooth normal, and the resolve lights every pixel with its shading normal from that,
-//see getRelighting in resolveVirtualLightmap.wgsl. False: the paths start around the shading normal, so the normal maps
-//only show as far as the texels resolve them
+//true: a texel also holds how its indirect light changes with the normal (texelExtraBuffer of updateVirtualLightmap.wgsl),
+//the paths of a cell start around the smooth normal, and the resolve lights every pixel with its shading normal from
+//that, see getRelighting in resolveVirtualLightmap.wgsl. False: the paths start around the shading normal, so the normal
+//maps only show in the indirect light as far as the texels resolve them. The sun light gets them per pixel either way:
+//a texel holds the visibility of the sun, the resolve takes the cosine of the shading normal
 override DIRECTIONAL_LIGHTMAP: bool = true;
 
 //no tile: not found, or the probe sequence is full of tiles that are in use
@@ -206,4 +208,32 @@ fn packGradient(g: vec3<f32>) -> u32 {
 fn unpackGradient(v: u32) -> vec3<f32> {
 	let q = vec3(f32(v & 0x7FFu), f32((v >> 11u) & 0x7FFu), f32(v >> 22u));
 	return (q - vec3(1023., 1023., 511.)) / (vec3(1023., 1023., 511.) * GRADIENT_COSINE_MIN);
+}
+
+//the index in texelExtraBuffer (see updateVirtualLightmap.wgsl) of the sun visibility of the texel at a texel index of
+//getTexelIndex. With DIRECTIONAL_LIGHTMAP the gradient is the word after it
+fn getTexelExtraIndex(index: u32) -> u32 {
+	return index * select(1u, 2u, DIRECTIONAL_LIGHTMAP);
+}
+
+//the steps of the channels of packVisibility
+const VISIBILITY_STEPS = vec3(2047., 2047., 1023.);
+
+//the sun visibility of a texel (see texelExtraBuffer in updateVirtualLightmap.wgsl), 0 to 1 per channel, as unorm of 11,
+//11 and 10 bits. dither: 0 to 1 per channel, added before rounding down. Rounded to nearest, a running average that
+//takes a step of less than half a unit (a sample near the average, at a high count) stays where it is, so it would stick
+//below or above the light of a texel that is almost all lit or shadowed. Dithered it is right on average
+fn packVisibility(v: vec3<f32>, dither: vec3<f32>) -> u32 {
+	let q = vec3<u32>(min(floor(clamp(v, vec3(0.), vec3(1.)) * VISIBILITY_STEPS + dither), VISIBILITY_STEPS));
+	return q.x | (q.y << 11u) | (q.z << 22u);
+}
+
+fn unpackVisibility(v: u32) -> vec3<f32> {
+	return vec3(f32(v & 0x7FFu), f32((v >> 11u) & 0x7FFu), f32(v >> 22u)) / VISIBILITY_STEPS;
+}
+
+//the light of the sun at a surface with normal n that sees visibility of it: the sun of getDirectLighting in
+//pathTrace.wgsl, from the center of its disc. Needs uniforms.lightDirection, directionalColor and directionalBrightness
+fn getSunLighting(n: vec3<f32>, visibility: vec3<f32>) -> vec3<f32> {
+	return uniforms.directionalColor * uniforms.directionalBrightness * max(dot(n, uniforms.lightDirection), 0.) * visibility;
 }

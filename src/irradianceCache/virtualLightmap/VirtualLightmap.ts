@@ -51,6 +51,8 @@ the diffuse lighting cached in a lightmap of a fixed size, which only holds what
  of a hash map on (face, level, tile), so finding the texels of a pixel is 1 lookup for the whole tile
 -a tile that is out of view keeps its place and its lighting, until another tile needs the place: then a tile that was
  unused for long makes room, see findOrInsert in updateVirtualLightmap.wgsl
+-a texel holds its indirect light and the visibility of the sun apart, with their own history while the light changes.
+ The resolve adds the sun with the cosine of the shading normal of every pixel, see texelExtraBuffer in updateVirtualLightmap.wgsl
 The update is like the one of SpatialHash: a random pixel per screen cell gets sampleCount paths, which end in the cached lighting
 of their first hit, and the result is accumulated in the texel of the pixel and in the texels of the coarser levels above it.
 But only 1 cell per texel traces per frame, the winner of a random bid, and a texel that holds accumulationMax paths takes no
@@ -71,8 +73,9 @@ export default class VirtualLightmap {
   private tileBuffer!: GPUBuffer;
   private tileTimeBuffer!: GPUBuffer;
   private lightingBuffer!: GPUBuffer;
-  //per texel how its light changes with the normal, with directional. See gradientBuffer in updateVirtualLightmap.wgsl
-  private gradientBuffer!: GPUBuffer;
+  //per texel the sun visibility, and with directional how its indirect light changes with the normal. See
+  //texelExtraBuffer in updateVirtualLightmap.wgsl
+  private texelExtraBuffer!: GPUBuffer;
   //per texel the highest bid of this frame
   private claimBuffer!: GPUBuffer;
   //the cells that trace this frame, and after those per screen cell the texel it bids on (from the claim pass to the
@@ -192,7 +195,7 @@ export default class VirtualLightmap {
     this.tileBuffer?.destroy();
     this.tileTimeBuffer?.destroy();
     this.lightingBuffer?.destroy();
-    this.gradientBuffer?.destroy();
+    this.texelExtraBuffer?.destroy();
     this.claimBuffer?.destroy();
 
     this.tileCount = Math.pow(this.size / this.tileSize, 2);
@@ -200,8 +203,9 @@ export default class VirtualLightmap {
     this.tileTimeBuffer = this.renderer.createBuffer(this.tileCount * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     //rgb lighting + sample count as 4 x f16 per texel
     this.lightingBuffer = this.renderer.createBuffer(this.size * this.size * 8, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-    //a word per texel, 64 MB at 4096. Without directional a word that is not read: the binding is in the layout
-    this.gradientBuffer = this.renderer.createBuffer(this.directional ? this.size * this.size * 4 : 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    //a word per texel for the visibility, a second one with directional for the gradient: 128 MB at 4096 then, the
+    //default limit of a storage binding, like lightingBuffer. See getTexelExtraIndex in virtualLightmap.wgsl
+    this.texelExtraBuffer = this.renderer.createBuffer(this.size * this.size * (this.directional ? 8 : 4), GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     this.claimBuffer = this.renderer.createBuffer(this.size * this.size * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
 
     [...this.updateShaders, this.resolveMaterial].forEach(s => {
@@ -209,7 +213,7 @@ export default class VirtualLightmap {
       s.setConstant('TILE_COUNT', this.tileCount);
       s.setBuffer('tileBuffer', this.tileBuffer);
       s.setBuffer('lightingBuffer', this.lightingBuffer);
-      s.setBuffer('gradientBuffer', this.gradientBuffer);
+      s.setBuffer('texelExtraBuffer', this.texelExtraBuffer);
     });
     this.updateShaders.forEach(s => {
       s.setBuffer('tileTimeBuffer', this.tileTimeBuffer);
@@ -328,6 +332,10 @@ export default class VirtualLightmap {
     //follows the light closer, higher is less noisy. Also the frames a tile can be out of view before its lighting
     //counts for less when it comes back. See getChangingCountMax and markUsed in updateVirtualLightmap.wgsl
     this.changeFrames = pgUpdate.addParamFloat('changeFrames', 30, 4, 120, params2);
+    //changeFrames for the sun visibility of the texels, at most changeFrames: their indirect light and their sun have
+    //their own history. Lower follows a moving shadow closer, higher is less noise in its penumbra. See getCountMax in
+    //updateVirtualLightmap.wgsl
+    pgUpdate.addParamFloat('directChangeFrames', 8, 1, 120, params2);
     //how far a model that is dragged changes the lighting: times the part of the hemisphere of a texel it covers. The
     //texels there get the short history of changeFrames, the rest of the scene stays as it is. Higher reaches further
     //but is more noise around the model, 0 is only the model itself and its sun shadow. See getDragInfluence
@@ -396,7 +404,7 @@ export default class VirtualLightmap {
       this.renderer.clearBuffer(this.tileBuffer);
       this.renderer.clearBuffer(this.tileTimeBuffer);
       this.renderer.clearBuffer(this.lightingBuffer);
-      this.renderer.clearBuffer(this.gradientBuffer);
+      this.renderer.clearBuffer(this.texelExtraBuffer);
       this.renderer.clearBuffer(this.claimBuffer);
       this.renderer.clearBuffer(this.traceArgsBuffer);
       this.refreshFrames = 0;

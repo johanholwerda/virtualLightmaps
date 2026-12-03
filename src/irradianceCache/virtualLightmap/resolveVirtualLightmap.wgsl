@@ -38,10 +38,14 @@ struct Uniforms {
 	//of the update, for showFeedTiles: the paths a feed texel holds and its size, see getFeedLevel
 	rayFeedPaths : f32,
 	feedTexelSize : f32,
-	//for rayTraceScene.wgsl, see Scene.bind
+	//for rayTraceScene.wgsl, see Scene.bind. lightDirection also for the sun, see getSunLighting in virtualLightmap.wgsl
 	lightDirection : vec3<f32>,
 	modelCount : f32,
 	bvhModelCount : f32,
+	//the sun of the path tracers, which the resolve adds to the indirect light of the texels: see fs_main
+	directionalColor : vec3<f32>,
+	directionalBrightness : f32,
+	directionalProbability : f32,
 }
 
 struct VertexInput {
@@ -56,8 +60,9 @@ struct VertexOutput {
 
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
 @group(0) @binding(1) var<storage, read> tileBuffer : array<u32>;
-//with DIRECTIONAL_LIGHTMAP: per texel the gradient of its light, see gradientBuffer in updateVirtualLightmap.wgsl
-@group(0) @binding(2) var<storage, read> gradientBuffer : array<u32>;
+//per texel the sun visibility, and with DIRECTIONAL_LIGHTMAP the gradient of its light: see texelExtraBuffer in
+//updateVirtualLightmap.wgsl
+@group(0) @binding(2) var<storage, read> texelExtraBuffer : array<u32>;
 @group(0) @binding(3) var<storage, read> lightingBuffer : array<vec2<u32>>;
 @group(0) @binding(4) var normalDepthTexture: texture_2d<u32>;
 //alpha 0 is the sky
@@ -108,14 +113,16 @@ Returns the lighting times the path count, and the path count: the paths of the 
 const GATHER_COUNT_MAX = .25;
 
 /*
-lighting: rgb and a path count w, the rgb either times w (gather, combine) or not (getLighting). gradient: with
-DIRECTIONAL_LIGHTMAP the gradient of the light (see gradientBuffer in updateVirtualLightmap.wgsl), not over its
-luminance, and times w like the rgb: so the texels and the levels blend it like the rgb, and dividing it by the
-luminance of the rgb at the end is the gradient of the blend. 0 without DIRECTIONAL_LIGHTMAP
+lighting: the indirect light, rgb and a path count w, the rgb either times w (gather, combine) or not (getLighting).
+gradient: with DIRECTIONAL_LIGHTMAP the gradient of that light (see texelExtraBuffer in updateVirtualLightmap.wgsl), not
+over its luminance, and times w like the rgb: so the texels and the levels blend it like the rgb, and dividing it by
+the luminance of the rgb at the end is the gradient of the blend. 0 without DIRECTIONAL_LIGHTMAP.
+visibility: of the sun (see texelExtraBuffer), times w like the rgb
  */
 struct Lighting {
 	lighting : vec4<f32>,
 	gradient : vec3<f32>,
+	visibility : vec3<f32>,
 }
 
 //the lighting of a texel, at its place in its tile. No lighting and no paths when the tile doesn't exist
@@ -131,7 +138,15 @@ fn loadGradient(tileIndex: u32, tileTexel: vec2<u32>, lighting: vec4<f32>) -> ve
 	if(tileIndex == TILE_NONE || lighting.a == 0.){
 		return vec3(0.);
 	}
-	return unpackGradient(gradientBuffer[(tileIndex * TILE_SIZE + tileTexel.y) * TILE_SIZE + tileTexel.x]) * getLuminance(lighting.rgb);
+	return unpackGradient(texelExtraBuffer[getTexelExtraIndex((tileIndex * TILE_SIZE + tileTexel.y) * TILE_SIZE + tileTexel.x) + 1u]) * getLuminance(lighting.rgb);
+}
+
+//the sun visibility of a texel, of its lighting of loadTexel
+fn loadVisibility(tileIndex: u32, tileTexel: vec2<u32>, lighting: vec4<f32>) -> vec3<f32> {
+	if(tileIndex == TILE_NONE || lighting.a == 0.){
+		return vec3(0.);
+	}
+	return unpackVisibility(texelExtraBuffer[getTexelExtraIndex((tileIndex * TILE_SIZE + tileTexel.y) * TILE_SIZE + tileTexel.x)]);
 }
 
 fn gather(surface: Surface, level: u32) -> Lighting {
@@ -174,7 +189,7 @@ fn gather(surface: Surface, level: u32) -> Lighting {
 	let weights = bilinear * min(counts, vec4(uniforms.accumulationMax * GATHER_COUNT_MAX));
 	let weight = weights.x + weights.y + weights.z + weights.w;
 	if(weight == 0.){
-		return Lighting(vec4(0.), vec3(0.));
+		return Lighting(vec4(0.), vec3(0.), vec3(0.));
 	}
 	let count = dot(bilinear, counts);
 	let sum = l00.rgb * weights.x + l10.rgb * weights.y + l01.rgb * weights.z + l11.rgb * weights.w;
@@ -183,7 +198,10 @@ fn gather(surface: Surface, level: u32) -> Lighting {
 		gradient = loadGradient(i00, p0, l00) * weights.x + loadGradient(i10, vec2(p1.x, p0.y), l10) * weights.y
 			+ loadGradient(i01, vec2(p0.x, p1.y), l01) * weights.z + loadGradient(i11, p1, l11) * weights.w;
 	}
-	return Lighting(vec4(sum / weight * count, count), gradient / weight * count);
+	let visibility = loadVisibility(i00, p0, l00) * weights.x + loadVisibility(i10, vec2(p1.x, p0.y), l10) * weights.y
+		+ loadVisibility(i01, vec2(p0.x, p1.y), l01) * weights.z + loadVisibility(i11, p1, l11) * weights.w;
+	let scale = count / weight;
+	return Lighting(vec4(sum * scale, count), gradient * scale, visibility * scale);
 }
 
 //the paths of a level at which the coarser level no longer counts, in ancestorWeights: see combine
@@ -209,15 +227,17 @@ fn combine(fine: Lighting, coarse: Lighting) -> Lighting {
 		return fine;
 	}
 	let priorWeight = min(c.w, uniforms.ancestorWeight) * (1. - f.w / priorEnd);
-	return Lighting(vec4(f.xyz + c.xyz / c.w * priorWeight, f.w + priorWeight), fine.gradient + coarse.gradient / c.w * priorWeight);
+	let coarseScale = priorWeight / c.w;
+	return Lighting(vec4(f.xyz + c.xyz * coarseScale, f.w + priorWeight), fine.gradient + coarse.gradient * coarseScale, fine.visibility + coarse.visibility * coarseScale);
 }
 
 //the lighting of gather or combine without the path count in the rgb and in the gradient
 fn normalizeLighting(l: Lighting) -> Lighting {
 	if(l.lighting.w == 0.){
-		return Lighting(vec4(0.), vec3(0.));
+		return Lighting(vec4(0.), vec3(0.), vec3(0.));
 	}
-	return Lighting(vec4(l.lighting.xyz / l.lighting.w, l.lighting.w), l.gradient / l.lighting.w);
+	let scale = 1. / l.lighting.w;
+	return Lighting(vec4(l.lighting.xyz * scale, l.lighting.w), l.gradient * scale, l.visibility * scale);
 }
 
 //between the 2 levels around the level of the pixel, so there is no seam where the level changes
@@ -240,10 +260,10 @@ fn getLighting(surface: Surface, levelF: f32) -> Lighting {
 	let w1 = select(0., t, c1.lighting.w > 0.);
 	if(w0 + w1 == 0.){
 		let has0 = c0.lighting.w > 0.;
-		return Lighting(vec4(select(c1.lighting.xyz, c0.lighting.xyz, has0), count), select(c1.gradient, c0.gradient, has0));
+		return Lighting(vec4(select(c1.lighting.xyz, c0.lighting.xyz, has0), count), select(c1.gradient, c0.gradient, has0), select(c1.visibility, c0.visibility, has0));
 	}
 	let w = 1. / (w0 + w1);
-	return Lighting(vec4((c0.lighting.xyz * w0 + c1.lighting.xyz * w1) * w, count), (c0.gradient * w0 + c1.gradient * w1) * w);
+	return Lighting(vec4((c0.lighting.xyz * w0 + c1.lighting.xyz * w1) * w, count), (c0.gradient * w0 + c1.gradient * w1) * w, (c0.visibility * w0 + c1.visibility * w1) * w);
 }
 
 /*
@@ -270,20 +290,17 @@ fn getLightingStochastic(surface: Surface, levelF: f32, noise: f32) -> Lighting 
 }
 
 /*
-with DIRECTIONAL_LIGHTMAP: the lighting of a texel is for the smooth normal n of its surface, this is what it is for the
-shading normal ns, as a factor. 1 where they are the same.
-g: the gradient of the light of the texel over its luminance, see gradientBuffer in updateVirtualLightmap.wgsl. The
-change to first order: ns tilts from n by its part along the surface. So the normal maps get the light of every side
-per pixel, also where the texels are larger than their bumps: direct sun light, and bounce light that comes more from
-1 side. Not light from 2 opposite sides, see gradientBuffer.
-Not the cosine of ns to the sun itself, which would be exact for the sun alone: the lighting of a texel is all of its
-light, and splitting it into a sun and the rest made pillars that get the sky from above and a sunlit floor from below
-take a sun from the wrong side, the joints of their stones dark instead of light.
+with DIRECTIONAL_LIGHTMAP: the indirect light of a texel is for the smooth normal n of its surface, this is what it is
+for the shading normal ns, as a factor. 1 where they are the same.
+g: the gradient of the light of the texel over its luminance, see texelExtraBuffer in updateVirtualLightmap.wgsl. The
+change to first order: ns tilts from n by its part along the surface. So the normal maps get the bounce light that
+comes more from 1 side per pixel, also where the texels are larger than their bumps. Not light from 2 opposite sides,
+see texelExtraBuffer. The sun is not in it: the texels hold its visibility, and fs_main takes the cosine of ns to it.
 Where ns leans away from the light the first order goes below 0, as if all of the light came from 1 direction: the
-gradient is up to 1 / GRADIENT_COSINE_MIN long (a low sun on a pillar), so a bump that leans a little away from it
-was black, the side of a joint that faces away from the sun. The light it misses is the rest (the sky, the bounce of a
-sunlit floor), which the gradient can't tell apart. So below 1 it falls off as 1 / (1 - x) instead: the same value and
-slope at 0, but never 0, half at x = -1
+gradient is up to 1 / GRADIENT_COSINE_MIN long (light through an opening low on 1 side), so a bump that leans a little
+away from it would be black. The light it misses is the rest (the sky, the bounce of the other side), which the
+gradient can't tell apart. So below 1 it falls off as 1 / (1 - x) instead: the same value and slope at 0, but never
+0, half at x = -1
  */
 fn getRelighting(n: vec3<f32>, ns: vec3<f32>, g: vec3<f32>) -> f32 {
 	let x = dot(ns - n * dot(ns, n), g);
@@ -297,8 +314,9 @@ fn getNoise(coord: vec2<u32>) -> f32 {
 }
 
 //the lightmap as it is stored: the tile slots in rows, a square in the middle of the screen with black borders next to it.
-//The lighting without the albedo. A slot is where the hash of its tile put it, so neighbouring tiles are not neighbours on a face.
-//Red tiles are empty slots, black texels are in a tile but no pixel sampled them yet
+//The lighting without the albedo, the sun as on a surface that faces it. A slot is where the hash of its tile put it, so
+//neighbouring tiles are not neighbours on a face. Red tiles are empty slots, black texels are in a tile but no pixel
+//sampled them yet
 fn getLightmapColor(uv: vec2<f32>) -> vec3<f32> {
 	let side = min(uniforms.resolution.x, uniforms.resolution.y);
 	let p = (uv * uniforms.resolution - (uniforms.resolution - side) * .5) / side;
@@ -312,8 +330,14 @@ fn getLightmapColor(uv: vec2<f32>) -> vec3<f32> {
 	if(tileBuffer[tileIndex] == 0u){
 		return vec3(.5, 0., 0.);
 	}
-	let lighting = unpackLighting(lightingBuffer[getTexelIndex(tileIndex, texel)]);
-	return toneMap(lighting.rgb * uniforms.exposure);
+	let texelIndex = getTexelIndex(tileIndex, texel);
+	let lighting = unpackLighting(lightingBuffer[texelIndex]);
+	if(lighting.a == 0.){
+		return vec3(0.);
+	}
+	let visibility = unpackVisibility(texelExtraBuffer[getTexelExtraIndex(texelIndex)]);
+	let sun = getSunLighting(uniforms.lightDirection, visibility);
+	return toneMap(mix(lighting.rgb, sun, uniforms.directionalProbability) * uniforms.exposure);
 }
 
 //showTraceSamplesMax: the cells that wanted to trace this frame as a part of traceCellsMax, black at 0 to white at 1, red
@@ -402,12 +426,21 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	}
 	let lighting = texelLighting.lighting;
 	//no texel yet, only the case for a few frames after a reset or a disocclusion: the albedo with a dim light, like resolveSpatialHash.wgsl
-	var l = select(vec3(.5), lighting.xyz, lighting.w > 0.);
-	if(DIRECTIONAL_LIGHTMAP && lighting.w > 0.){
-		let luminance = getLuminance(lighting.xyz);
-		if(luminance > 0.){
-			l *= getRelighting(normalDepth.xyz, loadShadingNormal(shadingNormalTexture, coord), texelLighting.gradient / luminance);
+	var l = vec3(.5);
+	if(lighting.w > 0.){
+		let ns = loadShadingNormal(shadingNormalTexture, coord);
+		var indirect = lighting.xyz;
+		if(DIRECTIONAL_LIGHTMAP){
+			let luminance = getLuminance(indirect);
+			if(luminance > 0.){
+				indirect *= getRelighting(normalDepth.xyz, ns, texelLighting.gradient / luminance);
+			}
 		}
+		//the sun with the cosine of the shading normal, so the normal maps show per pixel. Where the surface itself faces
+		//away from the sun the visibility is 0, see getSeededSunVisibility in pathTrace.wgsl. Combined like
+		//combineLighting of pathTrace.wgsl
+		let sun = getSunLighting(ns, texelLighting.visibility);
+		l = mix(indirect, sun, uniforms.directionalProbability);
 	}
 	//the lighting has no albedo, see getLighting in pathTrace.wgsl
 	var c = toneMap(albedo.xyz * l * uniforms.exposure);

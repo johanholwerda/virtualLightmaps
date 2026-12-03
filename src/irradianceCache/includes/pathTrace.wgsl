@@ -138,13 +138,29 @@ fn getSeededDirectLighting(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>) -> vec3<
 //sun sample i of sampleCount per frame, each to another point on the sun disc: their average is the direct lighting.
 //On its own, so the samples of a point can be spread over threads, like getIndirectPath. ns: the shading normal, see getShadedLighting
 fn getSeededDirectSample(p: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, seed: vec2<u32>, i: u32, sampleCount: u32) -> vec3<f32>{
+	return getDirectLighting(p, n, ns, getSunRandom(seed, i, sampleCount));
+}
+
+//the random numbers of sun sample i of sampleCount, a point on the sun disc
+fn getSunRandom(seed: vec2<u32>, i: u32, sampleCount: u32) -> vec2<f32> {
 	let index = getSampleNumber() * sampleCount + i;
-	//~index: a seed that differs from the ones of the indirect samples
-	var rSun = hash32uf(vec3<u32>(seed, ~index));
 	if(BLUE_NOISE){
-		rSun = getBlueNoise(seed, index, 1u);
+		return getBlueNoise(seed, index, 1u);
 	}
-	return getDirectLighting(p, n, ns, rSun);
+	//~index: a seed that differs from the ones of the indirect samples
+	return hash32uf(vec3<u32>(seed, ~index));
+}
+
+//the part of the sun that reaches p through the point of its disc of sun sample i, like getSeededDirectSample but without
+//the cosine and the color of the sun: 0 in a shadow or when that point is behind the surface of n, else the transmission
+//of the curtains on the way. Where the cosine is taken later, per pixel with its own normal: see getSunLighting in
+//virtualLightmap.wgsl
+fn getSeededSunVisibility(p: vec3<f32>, n: vec3<f32>, seed: vec2<u32>, i: u32, sampleCount: u32) -> vec3<f32>{
+	let l = sampleSunDirection(getSunRandom(seed, i, sampleCount));
+	if(dot(n, l) <= 0.){
+		return vec3(0.);
+	}
+	return getShadowTransmission(p + n * MIN_DIST, l);
 }
 
 //the paths of getShadedLighting, the light that arrives at p after a bounce

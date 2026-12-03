@@ -155,14 +155,16 @@ export default class IrradianceCacheDraw {
     const setBounceCount = (value: number) => bounceCountMaterials.forEach(m => m.setFloat('bounceCount', value));
     setBounceCount(pgRayTrace.addParamInt('bounceCount', 4, 0, 1, { callback: setBounceCount }).value);
     const params = { materials: pgRayTraceMaterials };
-    pgRayTrace.addParamFloat('directionalBrightness', 10, 0.0, 1.0, params);
-    pgRayTrace.addParamFloat('directionalProbability', .3, 0.0, 1.0, params);
+    //the resolve of the virtual lightmap adds the sun itself, its texels only hold its visibility
+    const sunParams = { materials: [...pgRayTraceMaterials, this.virtualLightmap.exposureMaterial] };
+    pgRayTrace.addParamFloat('directionalBrightness', 10, 0.0, 1.0, sunParams);
+    pgRayTrace.addParamFloat('directionalProbability', .3, 0.0, 1.0, sunParams);
     //the color of the noon sun, the day cycle makes it redder and dimmer near the horizon
-    const directionalColor = pgRayTrace.addParamColor('directionalColor', new Vector3(1,.8,.6), params);
+    const directionalColor = pgRayTrace.addParamColor('directionalColor', new Vector3(1,.8,.6), sunParams);
     //angular radius of the sun in radians, softens the shadows. The real sun is .0047
     pgRayTrace.addParamFloat('sunRadius', .02, 0, .2, params);
     //morning to evening and a quick night, see DayCycle
-    this.dayCycle = new DayCycle(this.scene, pgRayTraceMaterials, directionalColor);
+    this.dayCycle = new DayCycle(this.scene, sunParams.materials, directionalColor);
     this.dayCycle.init(pgRayTrace);
     //the noon sky, emissive: color times brightness, so the color picker stays in 0-1. Scene.createSky starts at (.25, .5, 1) * 4
     const params2 = { callback: () => updateSky() };
