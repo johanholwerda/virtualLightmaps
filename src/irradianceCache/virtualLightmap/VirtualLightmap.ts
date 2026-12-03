@@ -40,6 +40,37 @@ const QUALITY_SETTINGS: QualitySetting[] = [
 ];
 const QUALITY_DEFAULT = QUALITY_NAMES.indexOf('high');
 
+//what the resolve draws: the lit scene, a part of its light or a debug view. The VIEW_ constants of
+//resolveVirtualLightmap.wgsl, picked by the draw mode, see IrradianceCacheDraw
+export enum VirtualLightmapView {
+  FULL,
+  //the scene lit by the indirect light only, or by the sun only: together they are FULL
+  INDIRECT,
+  DIRECT,
+  //the light of FULL without the albedo
+  LIGHTING,
+  //the visibility of the sun the texels hold, white where it is lit
+  SUN_VISIBILITY,
+  //over FULL: the tiles of the level of the pixel in a color each, their texels as a checkerboard
+  TILES,
+  //over FULL: the level of the pixel in a color
+  LEVELS,
+  //over FULL: the pixels of texels that still take samples, that hold less than accumulationMax, in yellow
+  CONVERGING,
+  //over FULL: the pixels whose visibility is of a fine texel, at twice the resolution (see refineVisibility), in cyan
+  FINE_VISIBILITY,
+  //over FULL: the pixels no texel covers in red, the ones without visibility of the sun in magenta
+  HOLES,
+  //only the feed (see rayFeedPaths), the rest unlit: the lighting of the feed texel of every pixel, more yellow the
+  //less of rayFeedPaths paths it holds. Shows how much of the scene the rays have filled. What is in view stops
+  //filling when the cells have lighting there: look at what was out of view before. See getFeedColor in
+  //resolveVirtualLightmap.wgsl
+  FEED_TILES,
+  //the lightmap itself instead of the scene, as a square with black borders next to it. It doesn't move with the
+  //camera, so it gets no TAA pass, see usesTAAPass in IrradianceCacheDraw
+  LIGHTMAP,
+}
+
 /*
 the diffuse lighting cached in a lightmap of a fixed size, which only holds what is (and was) in view.
 -the charts are the faces of the models: every primitive has 6, see getSurface in virtualLightmap.wgsl. The lighting is
@@ -162,7 +193,6 @@ export default class VirtualLightmap {
   private lightChangeEnd = 0;
   private tileCountLog!: ParamLog;
   private tileCountReading = false;
-  public showLightmap!: ParamBool;
   private stochasticLevels!: ParamBool;
 
   public constructor(renderer: Renderer) {
@@ -310,7 +340,7 @@ export default class VirtualLightmap {
     //paths the running average of a texel holds, so a higher sampleCount gets there in fewer frames. Lower reacts faster to
     //changes, higher is less noisy. A texel that holds them gets no more paths while the light doesn't change, it is resolved.
     //At most 2048: the count is an f16, which has no gaps between its integers up to there.
-    //The resolve too, for showConverging
+    //The resolve too, for VirtualLightmapView.CONVERGING
     const setResolveAccumulationMax = (value: number) => this.resolveMaterial.setFloat('accumulationMax', value);
     this.accumulationMax = pgUpdate.addParamInt('accumulationMax', QUALITY_SETTINGS[QUALITY_DEFAULT].accumulationMax, 8, 2048, { ...params2, step:8, callback: setResolveAccumulationMax });
     setResolveAccumulationMax(this.accumulationMax.value);
@@ -322,7 +352,7 @@ export default class VirtualLightmap {
     //rays and a sun ray, and bounceCount is not used. See getIndirectPathSum in updateVirtualLightmap.wgsl.
     //The paths a feed texel holds: a path ends in a texel with the chance of the part of them it has. Higher is less
     //noise in the bounce light of what is out of view, but takes longer to fill and follows changes slower. 0: no feed,
-    //a path goes on for up to bounceCount bounces where the cells have no lighting. The resolve too, for showFeedTiles
+    //a path goes on for up to bounceCount bounces where the cells have no lighting. The resolve too, for VirtualLightmapView.FEED_TILES
     pgUpdate.addParamInt('rayFeedPaths', 128, 0, 1024, { ...pgSharedParams, step:8 });
     //the size of the feed texels in m, rounded to a level (texelSizeMin times a power of 2). The same everywhere and
     //wherever the camera is, so the feed of a surface stays as the camera moves. Larger fills faster and takes less of
@@ -381,23 +411,6 @@ export default class VirtualLightmap {
     this.stochasticLevels = pgResolve.addParamBool('stochasticLevels', true);
     //ancestorWeight for the visibility of the sun, in samples (of traceLanes sun rays)
     pgResolve.addParamFloat('visibilityAncestorWeight', 4, 0, 64, pgResolveParams);
-    //the pixels no texel covers in red, the ones without visibility of the sun in magenta
-    pgResolve.addParamBool('showHoles', false, pgResolveParams);
-    pgResolve.addParamBool('showLevels', false, pgResolveParams);
-    //the tiles in a color each, their texels as a checkerboard
-    pgResolve.addParamBool('showTiles', false, pgResolveParams);
-    //the pixels of texels that still take samples, that hold less than accumulationMax, in yellow
-    pgResolve.addParamBool('showConverging', false, pgResolveParams);
-    //the pixels whose visibility is of a fine texel, at twice the resolution (see refineVisibility), in cyan
-    pgResolve.addParamBool('showFineVisibility', false, pgResolveParams);
-    //only the feed (see rayFeedPaths), the rest unlit: the lighting of the feed texel of every pixel, more yellow the
-    //less of rayFeedPaths paths it holds. Shows how much of the scene the rays have filled. What is in view stops
-    //filling when the cells have lighting there: look at what was out of view before. See getFeedColor in
-    //resolveVirtualLightmap.wgsl
-    pgResolve.addParamBool('showFeedTiles', false, pgResolveParams);
-    //the lightmap itself instead of the scene, as a square with black borders next to it. It doesn't move with the camera,
-    //so it gets no TAA pass, see usesTAAPass in IrradianceCacheDraw
-    this.showLightmap = pgResolve.addParamBool('showLightmap', false, pgResolveParams);
     pgResolve.collapsed = true;
 
     //the layout of a shader has every binding of the source, so the passes that don't trace need them too
@@ -535,8 +548,9 @@ export default class VirtualLightmap {
     }
   }
 
-  //temporal: a TAA pass follows, which averages the noise of stochasticLevels
-  public draw(camera:Camera, gBuffer:RenderTexture, destination:RenderTexture | null = null, temporal = false) {
+  //temporal: a TAA pass follows, which averages the noise of stochasticLevels. view: what is drawn, see VirtualLightmapView
+  public draw(camera:Camera, gBuffer:RenderTexture, destination:RenderTexture | null = null, temporal = false, view = VirtualLightmapView.FULL) {
+    this.resolveMaterial.setFloat('view', view);
     this.resolveMaterial.setFloat('stochasticLevel', temporal && this.stochasticLevels.value ? 1 : 0);
     this.resolveMaterial.setFloat('frame', this.renderer.time.frameNumber);
     this.resolveMaterial.setVector3('cameraPosition', camera.worldPosition);

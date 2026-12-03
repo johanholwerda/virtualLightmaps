@@ -77,8 +77,8 @@ export default class Scene {
   private renderer:Renderer;
   //the sky sphere encloses Sponza, see createSponza
   private skyRadius = 0;
-  //half the size of the cube around the origin that contains the scene, sky included. A power of 2, the root of the
-  //octree. Needed before Sponza is loaded, createSponza checks it
+  //half the size of the cube around the origin that contains the scene, sky included. A power of 2. Needed before
+  //Sponza is loaded, createSponza checks it
   public readonly size = 32;
   public models: Model[] = [];
   private staticModels: Model[] = [];

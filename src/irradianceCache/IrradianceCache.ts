@@ -13,7 +13,7 @@ export default class IrradianceCache {
     this.renderer = new Renderer();
 
     const requiredFeatures: GPUFeatureName[] = ['float32-filterable'];
-    //updateOctree.wgsl has 9 storage buffers, the default is 8. Lowered to what the adapter supports, see checkRequiredLimitsAgainstAdapterLimits
+    //updateVirtualLightmap.wgsl has 10 storage buffers (meshBuffer of rayTraceScene.wgsl included), the default is 8. Lowered to what the adapter supports, see checkRequiredLimitsAgainstAdapterLimits
     const requiredLimits = {maxStorageBuffersPerShaderStage: 10};
     await this.renderer.init(canvasParent, {sampleCount: 1, requiredFeatures, requiredLimits});
 

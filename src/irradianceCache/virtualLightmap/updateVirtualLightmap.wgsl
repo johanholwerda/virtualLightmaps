@@ -162,7 +162,7 @@ lighting, and a count that is scaled (ageTile, capTexel, refresh_main) leaves it
 virtualLightmap.wgsl and addTexelSample.
 Atomic like lightingBuffer, written under the lock of the texel. Both are only read for a texel with paths: a texel of
 a tile that took the place of another one (findOrInsert) still has the gradient of that tile here. Its visibility is
-cleared then, so a feed tile, which never writes it, has none: showLightmap of the resolve adds it to all tiles
+cleared then, so a feed tile, which never writes it, has none: VIEW_LIGHTMAP of the resolve adds it to all tiles
  */
 @group(0) @binding(4) var<storage, read_write> texelExtraBuffer : array<atomic<u32>>;
 @group(0) @binding(5) var normalDepthTexture: texture_2d<u32>;
@@ -328,7 +328,7 @@ fn findOrInsert(surface: u32, level: u32, tile: vec2<u32>, stamp: u32) -> u32 {
 				for(var t = 0u; t < TILE_SIZE * TILE_SIZE; t++){
 					atomicStore(&lightingBuffer[(start + t) * 2u], 0u);
 					atomicStore(&lightingBuffer[(start + t) * 2u + 1u], 0u);
-					//the visibility too, so a feed tile has none for showLightmap, see texelExtraBuffer
+					//the visibility too, so a feed tile has none for VIEW_LIGHTMAP of the resolve, see texelExtraBuffer
 					atomicStore(&texelExtraBuffer[getTexelExtraIndex(start + t)], 0u);
 				}
 				return evictIndex;

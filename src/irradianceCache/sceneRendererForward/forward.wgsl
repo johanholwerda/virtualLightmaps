@@ -84,7 +84,7 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
 //	let c = sampleRay(ro, rd, u32(uniforms.frame));
 	let worldNormal = normalize(rotateQuaternion(sceneBuffer[i].quaternion, hit.xyz));
 
-	//alpha 0 marks the sky, which the octree doesn't store
+	//alpha 0 marks the sky, which has no texels
 	output.color = vec4(input.color, select(1., 0., i == u32(uniforms.modelCount) - 1u));
 	output.normalDepth = packNormalDepth(worldNormal, hit.w);
 	output.modelTriangle = packModelTriangle(i, 0u);
