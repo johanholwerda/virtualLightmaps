@@ -53,6 +53,8 @@ struct Uniforms {
 	visibilityAncestorWeight : f32,
 	//1: the visibility a level finer, see getVisibilityLevel
 	refineVisibility : f32,
+	//the levels below the texels of the pixel of the finest visibility, see getVisibilityLevel
+	refineLevels : f32,
 	//the pixels with a fine visibility texel in cyan, see getPixelVisibility
 	showFineVisibility : f32,
 }
@@ -314,34 +316,39 @@ fn getLevelLighting(surface: Surface, levelF: f32, noise: f32, visibility: bool)
 	return getLighting(surface, levelF, visibility);
 }
 
-//the level of the indirect light of a pixel at levelF: indirectLevelOffset coarser than its visibility, see getCellTexels
+//the level of the texels of a pixel at levelF, of its indirect light and its visibility where that doesn't vary:
+//indirectLevelOffset coarser than the level of the pixel, see getCellTexels
 //in updateVirtualLightmap.wgsl
 fn getIndirectLevel(levelF: f32) -> f32 {
 	return min(levelF + round(uniforms.indirectLevelOffset), f32(LEVEL_MAX));
 }
 
 /*
-the level of the visibility of a pixel at levelF: with refineVisibility a level below it, the texels at twice the
-resolution. Those are only there where the visibility is mixed (see getFineTexel in updateVirtualLightmap.wgsl): where
-they have no samples the gather and combine fall back to the texels of the level above, the level of the pixel. So
-there it is that level, not blended with the one above it as without refineVisibility: where the visibility is not
-mixed those are the same
+the level of the visibility of a pixel at levelF: that of its texels (getIndirectLevel, the indirect light), with
+refineVisibility refineLevels below it, the texels at up to 8 times the resolution. Those are only there where the
+visibility varies (see getFineTexels in updateVirtualLightmap.wgsl): where they have no samples the gather and combine
+fall back to the levels above them, and in fs_main to the level of the texels of the pixel
  */
 fn getVisibilityLevel(levelF: f32) -> f32 {
-	return select(levelF, max(levelF - 1., 0.), uniforms.refineVisibility > .5);
+	return max(getIndirectLevel(levelF) - select(0., round(uniforms.refineLevels), uniforms.refineVisibility > .5), 0.);
 }
 
-//the visibility texel of the pixel at the level of the pixel, or its fine texel a level below when that has samples:
-//rgb and the samples it holds. For showConverging and showFineVisibility. fine: it is the fine texel
+//the visibility texel of the pixel at the level of its texels, or the finest of its fine texels that has samples: rgb
+//and the samples it holds. For showConverging and showFineVisibility. fine: it is a fine texel
 struct PixelVisibility {
 	visibility : vec4<f32>,
 	fine : bool,
 }
 
-fn getPixelVisibility(surface: Surface, level: u32) -> PixelVisibility {
-	if(uniforms.refineVisibility > .5 && level > 0u){
-		let texel = getTexel(surface, level - 1u);
-		let tileIndex = findTile(surface.id, level - 1u, texel / TILE_SIZE);
+fn getPixelVisibility(surface: Surface, levelF: f32) -> PixelVisibility {
+	let base = u32(getIndirectLevel(levelF));
+	let refineLevels = select(0u, u32(round(uniforms.refineLevels)), uniforms.refineVisibility > .5);
+	for(var i = refineLevels; i > 0u; i--){
+		if(base < i){
+			continue;
+		}
+		let texel = getTexel(surface, base - i);
+		let tileIndex = findTile(surface.id, base - i, texel / TILE_SIZE);
 		if(tileIndex != TILE_NONE){
 			let v = unpackVisibility(texelExtraBuffer[getTexelExtraIndex(getTexelIndex(tileIndex, texel))]);
 			if(v.a > 0.){
@@ -349,8 +356,8 @@ fn getPixelVisibility(surface: Surface, level: u32) -> PixelVisibility {
 			}
 		}
 	}
-	let texel = getTexel(surface, level);
-	let tileIndex = findTile(surface.id, level, texel / TILE_SIZE);
+	let texel = getTexel(surface, base);
+	let tileIndex = findTile(surface.id, base, texel / TILE_SIZE);
 	if(tileIndex == TILE_NONE){
 		return PixelVisibility(vec4(0.), false);
 	}
@@ -485,12 +492,18 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	if(uniforms.showFeedTiles > .5){
 		return vec4(getFeedColor(surface, albedo.xyz), 1.);
 	}
-	//the visibility of the sun at the level of the pixel or a finer one (see getVisibilityLevel), the indirect light at
-	//a coarser one (see getIndirectLevel). The same noise, so the stochastic levels of both pick the finer or the coarser
-	//one together
+	//the indirect light at the level of the texels of the pixel (see getIndirectLevel), the visibility of the sun at
+	//finer ones where it varies (see getVisibilityLevel), else at that level too. The same noise, so the stochastic
+	//levels of both pick the finer or the coarser one together
 	let noise = getNoise(coord);
-	let visibility = getLevelLighting(surface, getVisibilityLevel(levelF), noise, true).lighting;
-	let texelLighting = getLevelLighting(surface, getIndirectLevel(levelF), noise, false);
+	let indirectLevel = getIndirectLevel(levelF);
+	let visibilityLevel = getVisibilityLevel(levelF);
+	var visibility = getLevelLighting(surface, visibilityLevel, noise, true).lighting;
+	//no fine texels: a level or 2 above the fine levels that were gathered
+	if(visibility.w == 0. && visibilityLevel < indirectLevel){
+		visibility = getLevelLighting(surface, indirectLevel, noise, true).lighting;
+	}
+	let texelLighting = getLevelLighting(surface, indirectLevel, noise, false);
 	let lighting = texelLighting.lighting;
 	//no texel yet, only the case for a few frames after a reset or a disocclusion: the albedo with a dim light, like resolveSpatialHash.wgsl
 	var l = vec3(.5);
@@ -529,12 +542,12 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	}
 	//the pixels whose visibility is of a fine texel, at twice the resolution (see getFineTexel in
 	//updateVirtualLightmap.wgsl), in cyan
-	if(uniforms.showFineVisibility > .5 && getPixelVisibility(surface, level).fine){
+	if(uniforms.showFineVisibility > .5 && getPixelVisibility(surface, levelF).fine){
 		c = mix(c, vec3(0., 1., 1.), .5);
 	}
 	if(uniforms.showConverging > .5){
 		//the visibility texel of the pixel, and its indirect texel
-		let pixelVisibility = getPixelVisibility(surface, level).visibility;
+		let pixelVisibility = getPixelVisibility(surface, levelF).visibility;
 		let indirectLevel = u32(getIndirectLevel(levelF));
 		let indirectTexel = getTexel(surface, indirectLevel);
 		let indirectTile = findTile(surface.id, indirectLevel, indirectTexel / TILE_SIZE);

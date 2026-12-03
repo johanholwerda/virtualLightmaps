@@ -216,23 +216,33 @@ fn getTexelExtraIndex(index: u32) -> u32 {
 	return index * select(1u, 2u, DIRECTIONAL_LIGHTMAP);
 }
 
-//the most samples the visibility of a texel counts, the most of the 8 bits of its count
-const VISIBILITY_COUNT_MAX = 255.;
+//the most samples the visibility of a texel counts, the most of the 7 bits of its count
+const VISIBILITY_COUNT_MAX = 127.;
+//the bit of the visibility word that its samples varied, see isVisibilityVaried
+const VISIBILITY_VARIED = 0x80000000u;
 
-//the sun visibility of a texel (see texelExtraBuffer in updateVirtualLightmap.wgsl): rgb 0 to 1 and the samples it
-//holds (a), as unorm of 8 bits per channel and the count in the last 8. A count of its own: a texel gets visibility
-//from the cells of its level and paths from the cells of a finer level, see indirectLevelOffset. dither: 0 to 1 per
-//channel, added before rounding down. Rounded to nearest, a running average that takes a step of less than half a unit
-//(a sample near the average, at a high count) stays where it is, so it would stick below or above the light of a
-//texel that is almost all lit or shadowed. Dithered it is right on average
-fn packVisibility(v: vec4<f32>, dither: vec3<f32>) -> u32 {
+/*
+the sun visibility of a texel (see texelExtraBuffer in updateVirtualLightmap.wgsl): rgb 0 to 1 and the samples it
+holds (a), as unorm of 8 bits per channel, the count in the 7 bits after them and the varied bit last. A count of its
+own: a texel gets visibility and paths from cells of other levels, see getFineTexels in updateVirtualLightmap.wgsl.
+dither: 0 to 1 per channel, added before rounding down. Rounded to nearest, a running average that takes a step of
+less than half a unit (a sample near the average, at a high count) stays where it is, so it would stick below or above
+the light of a texel that is almost all lit or shadowed. Dithered it is right on average
+ */
+fn packVisibility(v: vec4<f32>, dither: vec3<f32>, varied: bool) -> u32 {
 	let q = vec3<u32>(min(floor(clamp(v.rgb, vec3(0.), vec3(1.)) * 255. + dither), vec3(255.)));
 	let count = u32(clamp(round(v.a), 0., VISIBILITY_COUNT_MAX));
-	return q.x | (q.y << 8u) | (q.z << 16u) | (count << 24u);
+	return q.x | (q.y << 8u) | (q.z << 16u) | (count << 24u) | select(0u, VISIBILITY_VARIED, varied);
 }
 
 fn unpackVisibility(v: u32) -> vec4<f32> {
-	return vec4(f32(v & 0xFFu), f32((v >> 8u) & 0xFFu), f32((v >> 16u) & 0xFFu), 255. * f32(v >> 24u)) / 255.;
+	return vec4(vec3(f32(v & 0xFFu), f32((v >> 8u) & 0xFFu), f32((v >> 16u) & 0xFFu)) / 255., f32((v >> 24u) & 0x7Fu));
+}
+
+//the samples of a visibility word varied, some were far from the mean of the ones before: the visibility changes over
+//the texel, a shadow has an edge there. See addVisibilitySample in updateVirtualLightmap.wgsl
+fn isVisibilityVaried(v: u32) -> bool {
+	return (v & VISIBILITY_VARIED) != 0u;
 }
 
 //the light of the sun at a surface with normal n that sees visibility of it: the sun of getDirectLighting in

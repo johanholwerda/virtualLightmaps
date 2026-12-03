@@ -53,8 +53,10 @@ the diffuse lighting cached in a lightmap of a fixed size, which only holds what
  unused for long makes room, see findOrInsert in updateVirtualLightmap.wgsl
 -a texel holds its indirect light and the visibility of the sun apart, each with its own count and its own history while
  the light changes. The resolve adds the sun with the cosine of the shading normal of every pixel, see texelExtraBuffer in
- updateVirtualLightmap.wgsl. A pixel reads the indirect light indirectLevelOffset levels coarser than the visibility:
- it changes slower over a surface, and its paths are most of the cost, so a level coarser is a quarter of it
+ updateVirtualLightmap.wgsl. The texels of a cell are indirectLevelOffset levels coarser than texelsPerPixel: the
+ indirect light changes slower over a surface, and its paths are most of the cost, so a level coarser is a quarter of
+ it. The visibility shares those texels where it doesn't vary, and has texels refineLevels finer at the edges of the
+ shadows
 The update is like the one of SpatialHash: a random pixel per screen cell gets sampleCount paths, which end in the cached lighting
 of their first hit, and the result is accumulated in the texel of the pixel and in the texels of the coarser levels above it.
 But only 1 cell per texel traces per frame, the winner of a random bid, and a texel that holds accumulationMax paths takes no
@@ -275,17 +277,22 @@ export default class VirtualLightmap {
     //shading normal, so the bumps only show where the texels are smaller than them. Takes a word more per texel. A
     //change compiles the shaders again and starts the lightmap over. See getRelighting in resolveVirtualLightmap.wgsl
     this.directionalParam = pgShared.addParamBool('directional', this.directional);
-    //the levels the texels of the indirect light are coarser than those of the visibility of the sun: at 1 they are
-    //twice the size, so a quarter of them, which take a quarter of the paths. The indirect light changes slower over a
-    //surface than the shadows. 0: the same texels. See getCellTexels in updateVirtualLightmap.wgsl
+    //the levels the texels of the cells are coarser than texelsPerPixel: at 1 they are twice the size, so a quarter of
+    //them, which take a quarter of the paths. They hold the indirect light, which changes slower over a surface than
+    //the shadows, and the visibility of the sun where it doesn't vary. 0: the texels of texelsPerPixel. See
+    //getCellTexels in updateVirtualLightmap.wgsl
     pgShared.addParamInt('indirectLevelOffset', 1, 0, 2, pgSharedParams);
     //accumulationMax of the visibility of the sun, in samples (of traceLanes sun rays): a texel that holds them takes no
-    //more while the light doesn't change. At most 255, the count has 8 bits. The resolve too, for its gather
-    this.directAccumulationMax = pgShared.addParamInt('directAccumulationMax', 64, 4, 255, pgSharedParams);
-    //the visibility has texels at twice the resolution where it is mixed, at the edges of the shadows: the tiles of the
-    //level below, which only get a place there. The resolve reads the visibility a level finer, which is the texel of
-    //the level of the pixel where those have nothing. See getFineTexel in updateVirtualLightmap.wgsl
+    //more while the light doesn't change. At most 127, the count has 7 bits. The resolve too, for its gather
+    this.directAccumulationMax = pgShared.addParamInt('directAccumulationMax', 64, 4, 127, pgSharedParams);
+    //the visibility has finer texels where its samples vary, at the edges of the shadows: the tiles of the levels
+    //below the texels of the cells, which only get a place there. The resolve reads the visibility there, which is
+    //that of the texels of the pixel where those have nothing. See getFineTexels in updateVirtualLightmap.wgsl
     pgShared.addParamBool('refineVisibility', true, pgSharedParams);
+    //the levels below the texels of the cells the finest visibility texels are, at refineVisibility: 2 is 4 times the
+    //resolution of the indirect light along a side, 3 is 8 times. Those are 1 pixel at texelsPerPixel .25 and get a
+    //sample only in the frames a cell picks a pixel in them, so 3 converges slowly
+    pgShared.addParamInt('refineLevels', 2, 1, 3, pgSharedParams);
     this.tileCountLog = pgShared.addLog('tiles: 0');
     pgShared.collapsed = true;
 
