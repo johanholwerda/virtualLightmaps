@@ -1098,6 +1098,31 @@ fn getFineTexels(insert: bool) -> array<u32, REFINE_LEVELS_MAX> {
 	return indices;
 }
 
+/*
+the cell of the last getCellTexels refines its visibility, see getFineTexels: one of the 4 texels the resolve
+interpolates at its point at the level of its texels varied, not only the texel the point is in. The bilinear
+footprint of a pixel next to a varied texel reaches into it: a cell whose own texel was all shadow refined nothing,
+its pixels fell back to the texels of its level, and those blended in the grey of the edge texel next to them. Bites
+of light into the edge of a shadow, along the outline of the fine tiles. Worse after the camera moved: the texels of
+the new levels are resolved, they take no samples, so they don't get the varied bit of their own. The same footprint
+as isPixelVaried in resolveVirtualLightmap.wgsl
+ */
+fn isCellVaried() -> bool {
+	let q = cellSurface.position / getTexelSize(cellLevel) - .5;
+	let base = vec2<i32>(floor(q));
+	let last = getTexelCount(cellSurface, cellLevel) - 1;
+	let texel0 = vec2<u32>(clamp(base, vec2(0), last));
+	let texel1 = vec2<u32>(clamp(base + 1, vec2(0), last));
+	for(var i = 0u; i < 4u; i++){
+		let texel = vec2(select(texel0.x, texel1.x, (i & 1u) != 0u), select(texel0.y, texel1.y, (i & 2u) != 0u));
+		let tileIndex = find(cellSurface.id, cellLevel, texel / TILE_SIZE);
+		if(tileIndex != TILE_NONE && isVisibilityVaried(loadVisibilityWord(getTexelIndex(tileIndex, texel)))){
+			return true;
+		}
+	}
+	return false;
+}
+
 //the finest of getFineTexels the cell bids on when it refines, TILE_NONE when it has none (the lightmap is full there,
 //or the texel of the cell is too close to level 0)
 fn getFinestTexel(fines: array<u32, REFINE_LEVELS_MAX>) -> u32 {
@@ -1338,7 +1363,7 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 			}
 		}
 	}
-	//the visibility of its texel varied, so it bids on its finest fine texel instead, see getFineTexels. Not without
+	//the visibility around its texel varied (isCellVaried), so it bids on its finest fine texel instead, see getFineTexels. Not without
 	//that texel, when the lightmap is full there: then it is the texel of the cell
 	let texel = indices[0];
 	var fines: array<u32, REFINE_LEVELS_MAX>;
@@ -1347,7 +1372,7 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 	}
 	var refined = false;
 	if(texel != TILE_NONE){
-		let varied = isVisibilityVaried(loadVisibilityWord(texel));
+		let varied = isCellVaried();
 		fines = getFineTexels(varied);
 		refined = varied && getFinestTexel(fines) != TILE_NONE;
 		if(uniforms.dragStrokeEnd != 0u){
