@@ -48,11 +48,15 @@ const SPONZA_COLORS: {[material: number]: Vector3} = {
   18: new Vector3(.85, .1, .08),
   19: new Vector3(.1, .7, .15),
 };
-//the chance a ray passes through a surface, see traceRay in rayTraceScene.wgsl: the curtains let through half of
-//the light, in their color. They are drawn opaque. A curtain is a thin closed solid, so a ray passes 2 surfaces: the
-//chance per surface is the root of CURTAIN_TRANSMISSION, and the shader tints by the root of the albedo per surface
+//the chance a ray passes through a surface, see traceRay in rayTraceScene.wgsl: the banners and the curtains let
+//through half of the light, in their color. They are drawn opaque. Both are thin closed solids, so a ray passes 2
+//surfaces: the chance per surface is the root of CURTAIN_TRANSMISSION, and the shader tints by the root of the albedo
+//per surface
 const CURTAIN_TRANSMISSION = .5;
 const SPONZA_TRANSMISSION: {[material: number]: number} = {
+  // 14: Math.sqrt(CURTAIN_TRANSMISSION),
+  // 15: Math.sqrt(CURTAIN_TRANSMISSION),
+  // 16: Math.sqrt(CURTAIN_TRANSMISSION),
   17: Math.sqrt(CURTAIN_TRANSMISSION),
   18: Math.sqrt(CURTAIN_TRANSMISSION),
   19: Math.sqrt(CURTAIN_TRANSMISSION),

@@ -53,7 +53,7 @@ for (const [index, source] of sources.entries()) {
         const STONE = [.8, .8, .8];
         const COLORS = {14: [.1, .7, .15], 15: [.1, .25, .85], 16: [.85, .1, .08], 17: [.1, .25, .85], 18: [.85, .1, .08], 19: [.1, .7, .15]};
         const T = Math.sqrt(.5);
-        const TRANSMISSION = {17: T, 18: T, 19: T};
+        const TRANSMISSION = {14: T, 15: T, 16: T, 17: T, 18: T, 19: T};
         export function buildMesh(glb) {
           LogGL.ENABLED = false;
           const geometry = new GLBGeometry(glb, m => m.alphaMode == 'MASK' || m.alphaMode == 'BLEND');

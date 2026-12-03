@@ -164,7 +164,7 @@ fn passSurface(ro: vec3<f32>, rd: vec3<f32>, t: f32, triangle: u32, modelIndex: 
 }
 
 //what a ray that passes through a surface with this albedo keeps. The root: the surfaces that let light through are
-//thin closed solids (the curtains of Sponza), a ray passes 2 surfaces and gets the albedo once
+//thin closed solids (the banners and the curtains of Sponza), a ray passes 2 surfaces and gets the albedo once
 fn getSurfaceTransmission(albedo: vec3<f32>) -> vec3<f32> {
 	return sqrt(albedo);
 }
@@ -650,7 +650,7 @@ fn traceBVH(ro: vec3<f32>, rd: vec3<f32>, result: ptr<function, HitResult>, anyH
 /*
 the closest hit: the static models through the BVH, then the other models one by one (from the last, see below), then
 the sky (the last model) when nothing was hit. The models are in this order in sceneBuffer, see Scene.ts.
-A surface that lets light through (the curtains, see Scene.SPONZA_TRANSMISSION) is passed with its chance of
+A surface that lets light through (the banners and the curtains, see Scene.SPONZA_TRANSMISSION) is passed with its chance of
 getTransmitRandom: the ray goes on behind it, and transmission gets its albedo (see passSurface). So that part of the
 light goes through it, in its color, and the rest is reflected by it. The callers multiply the light of the path with
 transmission. The passes are decided in the traversal of the mesh, so a ray through a curtain is still 1 traversal.

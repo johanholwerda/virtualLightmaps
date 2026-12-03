@@ -1,0 +1,138 @@
+DIRECT LIGHT AT 2x RESOLUTION, INDIRECT AT HALF RESOLUTION
+(conversation of 2026-12-03, branch sponza)
+
+======================================================================
+QUESTION
+======================================================================
+
+What would need to happen if I want the direct light to be 2x the resolution and the indirect half the
+resolution? Would it be more expensive? What are the pros and cons? Would we need to resolve lighting twice?
+Or can direct and indirect use the same hash but just use different textures (16 x 16 tiles vs 4 x 4)?
+Would direct light need an extra ancestor to be able to stop accumulating early (ancestor cells all lit /
+unlit)?
+Or differently: have a separate lightmap for direct lighting tiles that have shading in them (not fully white
+or black). Those should be few.
+
+======================================================================
+ANSWER
+======================================================================
+
+The short answer is yes, it can be done, and it should be cheaper overall. The main gain comes from storing
+direct light separately from indirect light, more than from the resolution split itself.
+
+
+HOW IT WORKS NOW
+----------------
+
+- A texel stores one value: combineLighting(indirect, direct), which is direct and indirect mixed by
+  directionalProbability. The gradient mixes both too (trace_main, updateVirtualLightmap.wgsl:1190-1193).
+- Each cell traces sampleCount paths (each several rays, with cache lookups and the feed) plus traceLanes sun
+  rays. Nearly all the cost is in the paths.
+- At "high": texelsPerPixel = 0.25, so a texel is about 4x4 px. A cell is about 2.8x2.8 px, so roughly 2
+  cells compete for each texel.
+- The resolve relights each pixel from the shared gradient. getRelighting has a 1/(1-x) workaround mainly
+  because the sun is a single direction, which a first-order gradient models badly.
+
+
+STORE DIRECT AS VISIBILITY ONLY
+-------------------------------
+
+Whichever layout you choose, store direct as sun visibility (one scalar plus a count) instead of rgb plus
+gradient. The resolve then computes sunColor * vis * max(dot(ns, L), 0) per pixel, using the shading normal.
+
+- Normal maps under the sun become exact. The gradient approximation and its workaround are only needed for
+  indirect.
+- The indirect gradient gets smaller and smoother, so packGradient quantizes it better.
+- A change in sun color or brightness no longer invalidates anything. Only a change in sun direction does.
+- Separate histories during the day cycle. Direct can keep a very short history (moving shadows without
+  ghosting), while indirect keeps a long one (less noise). With one combined value, changeFrames has to
+  compromise between the two. This is probably the biggest quality gain.
+- Visibility has zero variance wherever a texel is fully lit or fully shadowed. Such a texel can be marked
+  converged after a handful of identical samples, with no ancestor needed. Only penumbra texels need many
+  samples.
+
+
+COST
+----
+
+Rough numbers for 1080p at "high":
+
+                              Texels in view   Samples to converge             Cost per sample
+  Now (combined)              ~130k            2048 paths                      paths + sun rays
+  Indirect at 1/2 res         ~32k             2048 paths                      paths
+  Direct at 2x res, dense     ~520k            ~8 (uniform) to ~64 (penumbra)  1 any-hit shadow ray
+  Direct at 2x res, sparse    ~50-130k *       same                            same
+
+  * guess: 10-25% of texels have shadow edges
+
+The paths to converge drop by about 4x, and direct adds cheap shadow rays. Tracing gets cheaper overall.
+The costs that go up:
+
+- The claim pass. A direct texel (2x2 px) is smaller than a cell (2.8 px), so it gets a sample about every
+  2 frames. That's acceptable given how few samples it needs. Otherwise direct needs its own finer cells or
+  several pixels per cell.
+- The resolve does a second gather. It's one fragment pass, not two: a 1-channel direct gather (4 taps with
+  stochasticLevels) next to the indirect one.
+- The indirect tile shrinks to 4x4 texels, so more of its bilinear taps cross a tile border. Per axis that
+  goes from 1/8 to 1/4 of pixels, and each crossing is an extra findTile in gather
+  (resolveVirtualLightmap.wgsl:152-161).
+- Indirect at 1/2 res loses detail. Contact shading in corners and creases (a lot of that in Sponza) gets
+  blurrier. Thin walls leak more. The gradient helps with normal maps but not with this.
+
+
+SAME HASH, DIFFERENT TEXTURES?
+------------------------------
+
+Yes, that works. Keep one key (face, level, tile) with two payloads per slot: 16x16 direct and 4x4 indirect
+over the same area. The numbers fit exactly, since 8x8 doubled is 16x16 and halved is 4x4.
+
+Pros:
+- One findOrInsert and one find serve both.
+- Eviction stays shared.
+- Ancestor levels stay aligned.
+
+Cons:
+- Every tile pays for the direct payload, even uniform ones, which are most of them. 256 direct words
+  (f16 visibility + f16 count) plus 48 indirect words (4x4 x 3) is 304 words per tile, versus 192 now.
+  That's about 1.6x the memory for the same number of tiles, or about 2.9x if direct were stored as rgb.
+- You need two bids per cell, two trace lists and two claimBuffer regions. Direct work is 1 ray and indirect
+  work is 24 paths, so they should go in separate dispatches. Mixed in one wave, the threads would wait on
+  each other.
+
+
+SPARSE DIRECT (THE SECOND IDEA) - RECOMMENDED, AS A MIX OF BOTH
+---------------------------------------------------------------
+
+1. The indirect texel keeps a coarse direct value: visibility mean plus a variance (or "saw lit" /
+   "saw shadow" bits).
+   - Bounce lookups (getCachedLighting) and the feed still need direct light at hit points. They read this
+     coarse value and never touch the fine data.
+   - Use variance rather than "fully black or white": the curtains' transmission gives uniformly grey
+     shadows, which also need no fine texels.
+2. Add one word per tile slot pointing into a separate pool of fine direct blocks, or TILE_NONE. A block is
+   allocated only when variance > 0. It's still a single hash lookup, with no second hash.
+3. Allocate per indirect texel (4x4 direct values), not per tile. Shadow edges are lines, so the finer
+   granularity saves a lot.
+
+On the ancestor question: no extra level is needed. The indirect texel, 2 levels coarser than direct, is
+already that ancestor. It answers "lit, unlit or constant here, so skip the fine texels."
+
+Problems to plan for:
+- Dilation. The bilinear footprint of a pixel reaches into neighbouring indirect texels. So fine blocks need
+  to exist for edge texels AND their neighbours, or you get seams where the coarse visibility meets the fine
+  one. Dilation also lets a slowly moving shadow edge find its blocks already there.
+- Missed thin shadows. A shadow covering 5% of a texel is missed by 32 samples about 19% of the time. When
+  it is found later, it pops in. Re-probing uniform texels at a low rate, like feedRefresh, would catch these.
+- Churn during the day cycle. Edges sweep across the scene, so blocks are allocated and freed constantly.
+  You need hysteresis, and while the sun moves the coarse value shows a soft shadow until the fine block
+  converges.
+- Complexity. It's a third structure with its own eviction, plus separate claim and trace paths for direct.
+
+
+SUGGESTED ORDER
+---------------
+
+1. Split direct into its own visibility value, with N.L computed analytically in the resolve, still at the
+   current resolution and in the same tile. That gets the day-cycle and normal-map gains on its own.
+2. Move indirect to 1/2 res and check how much contact detail Sponza loses.
+3. Add the sparse fine direct pool last.
