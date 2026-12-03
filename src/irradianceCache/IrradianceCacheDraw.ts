@@ -8,13 +8,7 @@ import ParamSelect from "webGPU-framework/utils/params/ParamSelect";
 import Scene from "./scene/Scene";
 import Vector3 from "webGPU-framework/renderer/math/Vector3";
 import SceneRendererForward from "./sceneRendererForward/SceneRendererForward";
-import ReprojectAndFill from "./reprojectAndFill/ReprojectAndFill";
-import TemporalAccumulate from "./temporalAccumulate/TemporalAccumulate";
-import Resolve from "./shared/Resolve";
-import TemporalAccumulateHalfRes from "./temporalAccumulateHalfRes/TemporalAccumulateHalfRes";
-import OctreeUpdater, { OctreeDrawMode } from "./octree/octreeUpdater/OctreeUpdater";
-import SpatialHash from "./spatialHash/SpatialHash";
-import VirtualLightmap from "./virtualLightmap/VirtualLightmap";
+import VirtualLightmap, { VirtualLightmapView } from "./virtualLightmap/VirtualLightmap";
 import VertexFragmentShader from "webGPU-framework/renderer/material/VertexFragmentShader";
 import showNormal from "./showNormal.wgsl?raw";
 import showModel from "./showModel.wgsl?raw";
@@ -26,24 +20,50 @@ import TAA from "./taa/TAA";
 import DayCycle from "./scene/DayCycle";
 import SceneEditor from "./scene/SceneEditor";
 
+//the drawMode param: the virtual lightmap with one of its views (see VirtualLightmapView), groundTruth, or a view of
+//the gBuffer. In the order of the dropdown, see DRAW_MODE_NAMES
 enum DrawMode {
-  OCTREE_SPLAT,
-  OCTREE_RESOLVE,
-  OCTREE_RAY_MARCH,
-  OCTREE_DEBUG,
-  SPATIAL_HASH,
   VIRTUAL_LIGHTMAP,
-  REPROJECT_AND_FILL,
-  TEMPORAL_ACCUMULATION,
-  TEMPORAL_ACCUMULATE_HALF_RES,
+  INDIRECT,
+  DIRECT,
+  LIGHTING,
+  SUN_VISIBILITY,
+  TILES,
+  LEVELS,
+  CONVERGING,
+  FINE_VISIBILITY,
+  HOLES,
+  FEED_TILES,
+  LIGHTMAP,
+  //the path tracer, the reference for the virtual lightmap
+  GROUND_TRUTH,
   ALBEDO,
   NORMAL,
+  //the normal with the normal maps, see packShadingNormal in includes/gBuffer.wgsl
+  SHADING_NORMAL,
   MODEL_ID,
   TRIANGLE_INDEX,
-  GROUND_TRUTH,
-  //the normal with the normal maps, see packShadingNormal in includes/gBuffer.wgsl. Last, so the indices of the others stay
-  SHADING_NORMAL,
 }
+
+//the options of the drawMode param, in the order of DrawMode
+const DRAW_MODE_NAMES = ['virtualLightmap', 'indirect', 'direct', 'lighting', 'sunVisibility', 'tiles', 'levels', 'converging',
+  'fineVisibility', 'holes', 'feedTiles', 'lightmap', 'groundTruth', 'albedo', 'normal', 'shadingNormal', 'modelID', 'triangleIndex'];
+
+//the view of the virtual lightmap per draw mode, the other draw modes don't draw it
+const LIGHTMAP_VIEWS: Partial<Record<DrawMode, VirtualLightmapView>> = {
+  [DrawMode.VIRTUAL_LIGHTMAP]: VirtualLightmapView.FULL,
+  [DrawMode.INDIRECT]: VirtualLightmapView.INDIRECT,
+  [DrawMode.DIRECT]: VirtualLightmapView.DIRECT,
+  [DrawMode.LIGHTING]: VirtualLightmapView.LIGHTING,
+  [DrawMode.SUN_VISIBILITY]: VirtualLightmapView.SUN_VISIBILITY,
+  [DrawMode.TILES]: VirtualLightmapView.TILES,
+  [DrawMode.LEVELS]: VirtualLightmapView.LEVELS,
+  [DrawMode.CONVERGING]: VirtualLightmapView.CONVERGING,
+  [DrawMode.FINE_VISIBILITY]: VirtualLightmapView.FINE_VISIBILITY,
+  [DrawMode.HOLES]: VirtualLightmapView.HOLES,
+  [DrawMode.FEED_TILES]: VirtualLightmapView.FEED_TILES,
+  [DrawMode.LIGHTMAP]: VirtualLightmapView.LIGHTMAP,
+};
 
 export default class IrradianceCacheDraw {
   private renderer: Renderer;
@@ -51,18 +71,11 @@ export default class IrradianceCacheDraw {
   private scene:Scene;
   private sceneRendererForward:SceneRendererForward;
   private gBuffer:RenderTexture;
-  private reprojectAndFill:ReprojectAndFill;
   private drawMode!: ParamSelect;
   private showNormalMaterial:VertexFragmentShader;
   private showShadingNormalMaterial:VertexFragmentShader;
   private showModelMaterial:VertexFragmentShader;
   private showTriangleMaterial:VertexFragmentShader;
-  private resolve!: Resolve;
-  private temporalAccumulation: TemporalAccumulate;
-  private temporalAccumulationResolve: Resolve;
-  private temporalAccumulateHalfRes: TemporalAccumulateHalfRes;
-  private indirectLightingOctree!: OctreeUpdater;
-  private spatialHash: SpatialHash;
   private virtualLightmap: VirtualLightmap;
   private groundTruth: GroundTruth;
   private taa: TAA;
@@ -92,19 +105,6 @@ export default class IrradianceCacheDraw {
     //maps (see packShadingNormal), for the rays of the virtual lightmap and groundTruth
     this.gBuffer = new RenderTexture(this.renderer, 1, 1, {scaleToCanvas: true, depth:true, formats: ['rgba8unorm', 'rg32uint', 'r32uint', 'r32uint']});
 
-    this.reprojectAndFill = new ReprojectAndFill(this.renderer);
-
-    this.resolve = new Resolve(this.renderer);
-
-    this.temporalAccumulation = new TemporalAccumulate(this.renderer);
-    this.temporalAccumulationResolve = new Resolve(this.renderer);
-
-    this.temporalAccumulateHalfRes = new TemporalAccumulateHalfRes(this.renderer);
-
-    this.indirectLightingOctree = new OctreeUpdater(this.renderer, this.scene.size);
-
-    this.spatialHash = new SpatialHash(this.renderer);
-
     this.virtualLightmap = new VirtualLightmap(this.renderer);
 
     this.groundTruth = new GroundTruth(this.renderer);
@@ -122,32 +122,17 @@ export default class IrradianceCacheDraw {
 
   public init(uiVisible:boolean): void {
     //the materials of the exposure param
-    const paramGroupMaterials = [
-      ...this.indirectLightingOctree.exposureMaterials,
-      this.spatialHash.exposureMaterial,
-      this.virtualLightmap.exposureMaterial,
-      this.resolve.exposureMaterial,
-      this.temporalAccumulationResolve.exposureMaterial,
-      this.temporalAccumulateHalfRes.exposureMaterial,
-      this.groundTruth.exposureMaterial
-    ];
+    const paramGroupMaterials = [this.virtualLightmap.exposureMaterial, this.groundTruth.exposureMaterial];
     const paramGroup: ParamGroup = new ParamGroup('controls');
-    //the order of DrawMode
-    const drawModeNames = ['octreeSplat', 'octreeResolve', 'octreeRayMarch', 'octreeDebug', 'spatialHash', 'virtualLightmap', 'reprojectAndFill', 'temporalAccumulation', 'temporalAccumulateHalfRes', 'albedo', 'normal', 'modelID', 'triangleIndex', 'groundTruth', 'shadingNormal'];
-    this.drawMode = paramGroup.addParamSelect('drawMode', DrawMode.VIRTUAL_LIGHTMAP, drawModeNames);
+    this.drawMode = paramGroup.addParamSelect('drawMode', DrawMode.VIRTUAL_LIGHTMAP, DRAW_MODE_NAMES);
     //one exposure for all the draw modes, the lighting is HDR
     paramGroup.addParamFloat('exposure', 1.5, 0, 3, { materials: paramGroupMaterials });
     this.taa.init(paramGroup);
     this.scene.init();
     const cachedPathMaterials = [
       this.sceneRendererForward.material,
-      this.indirectLightingOctree.updateShader,
-      this.spatialHash.updateShader,
       //all its passes: visibility_main traces the sun too, the claim pass uses sunRadius for the shadow of a dragged model
       ...this.virtualLightmap.updateShaders,
-      this.reprojectAndFill.fillShader,
-      this.temporalAccumulation.fillShader,
-      this.temporalAccumulateHalfRes.accumulateShader
     ];
     const pgRayTraceMaterials = [...cachedPathMaterials, this.groundTruth.accumulateShader];
     const pgRayTrace = paramGroup.addGroup('rayTrace');
@@ -186,24 +171,6 @@ export default class IrradianceCacheDraw {
     this.sceneRendererForward.init(this.scene);
     this.sceneEditor.init();
 
-
-    const pgReprojectAndFill = paramGroup.addGroup('reprojectAndFill');
-    this.reprojectAndFill.init(pgReprojectAndFill, this.scene);
-    this.resolve.init(pgReprojectAndFill, this.scene);
-
-    //without the denoise by default: the plain baseline. The sample count shows white where the pixels stopped getting
-    //samples, at the accumulationMax default
-    const pgTemporalAccumulation = paramGroup.addGroup('temporalAccumulation');
-    this.temporalAccumulation.init(pgTemporalAccumulation, this.scene);
-    this.temporalAccumulationResolve.init(pgTemporalAccumulation, this.scene, 1, 64);
-
-    this.temporalAccumulateHalfRes.init(paramGroup.addGroup('temporalAccumulateHalfRes'), this.scene);
-
-    const pgOctree = paramGroup.addGroup('octree');
-    this.indirectLightingOctree.init(pgOctree, this.scene);
-
-    this.spatialHash.init(paramGroup, this.scene);
-
     this.virtualLightmap.init(paramGroup, this.scene);
 
     this.groundTruth.init(paramGroup, this.scene);
@@ -228,7 +195,7 @@ export default class IrradianceCacheDraw {
     this.scene.lightChanging = this.scene.sunChanging || this.sceneEditor.dragging;
 
     const drawMode = this.drawMode.value as DrawMode;
-    const octreeDrawMode = this.getOctreeDrawMode(drawMode);
+    const lightmapView = LIGHTMAP_VIEWS[drawMode];
     const taaEnabled = this.taa.enabled.value;
     const taaPass = taaEnabled && this.usesTAAPass(drawMode);
     //groundTruth has the TAA integrated: the jittered samples average in its accumulation
@@ -247,11 +214,7 @@ export default class IrradianceCacheDraw {
     this.renderer.startRenderPass(this.gBuffer);
     this.sceneRendererForward.draw(this.camera, this.scene);
 
-    if(octreeDrawMode !== null) {
-      this.indirectLightingOctree.update(this.gBuffer, this.camera);
-    }else if(drawMode == DrawMode.SPATIAL_HASH){
-      this.spatialHash.update(this.gBuffer, this.camera);
-    }else if(drawMode == DrawMode.VIRTUAL_LIGHTMAP){
+    if(lightmapView !== undefined){
       this.virtualLightmap.update(this.gBuffer, this.camera);
     }else if(drawMode == DrawMode.GROUND_TRUTH){
       this.groundTruth.update(this.gBuffer, this.camera);
@@ -259,20 +222,8 @@ export default class IrradianceCacheDraw {
 
     this.renderer.startRenderPass(destination);
 
-    if(octreeDrawMode !== null) {
-      this.indirectLightingOctree.draw(octreeDrawMode, this.camera, this.gBuffer, destination);
-    }else if(drawMode == DrawMode.SPATIAL_HASH){
-      this.spatialHash.draw(this.camera, this.gBuffer, destination);
-    }else if(drawMode == DrawMode.VIRTUAL_LIGHTMAP){
-      this.virtualLightmap.draw(this.camera, this.gBuffer, destination, taaPass);
-    }else if(drawMode == DrawMode.REPROJECT_AND_FILL){
-      this.reprojectAndFill.draw(this.camera, this.gBuffer);
-      this.resolve.draw(this.reprojectAndFill.lighting, this.gBuffer, this.camera, destination);
-    }else if(drawMode == DrawMode.TEMPORAL_ACCUMULATION){
-      this.temporalAccumulation.draw(this.camera, this.gBuffer);
-      this.temporalAccumulationResolve.draw(this.temporalAccumulation.lighting, this.gBuffer, this.camera, destination);
-    }else if(drawMode == DrawMode.TEMPORAL_ACCUMULATE_HALF_RES){
-      this.temporalAccumulateHalfRes.draw(this.camera, this.gBuffer, destination);
+    if(lightmapView !== undefined){
+      this.virtualLightmap.draw(this.camera, this.gBuffer, destination, taaPass, lightmapView);
     }else if(drawMode == DrawMode.ALBEDO){
       this.renderer.blit(this.gBuffer.views[0], destination);
     }else if(drawMode == DrawMode.NORMAL){
@@ -294,19 +245,11 @@ export default class IrradianceCacheDraw {
     this.sceneEditor.draw();
   }
 
-  //the draw modes that resolve the lighting per pixel get a TAA pass. Not the views of the raw gBuffer and the octree
-  //debug, and not groundTruth: that accumulates the jittered samples itself. Not the lightmap view of the virtual lightmap
-  //either: that is in lightmap space, the reprojection with the camera would smear it
+  //the draw modes of the virtual lightmap get a TAA pass, they resolve the lighting per pixel. Not the views of the raw
+  //gBuffer, and not groundTruth: that accumulates the jittered samples itself. Not the lightmap view of the virtual
+  //lightmap either: that is in lightmap space, the reprojection with the camera would smear it
   private usesTAAPass(drawMode:DrawMode): boolean {
-    if(drawMode == DrawMode.VIRTUAL_LIGHTMAP && this.virtualLightmap.showLightmap.value) return false;
-    return drawMode != DrawMode.OCTREE_DEBUG && drawMode != DrawMode.ALBEDO && drawMode != DrawMode.NORMAL && drawMode != DrawMode.SHADING_NORMAL && drawMode != DrawMode.MODEL_ID && drawMode != DrawMode.TRIANGLE_INDEX && drawMode != DrawMode.GROUND_TRUTH;
-  }
-
-  private getOctreeDrawMode(drawMode:DrawMode): OctreeDrawMode | null {
-    if(drawMode == DrawMode.OCTREE_SPLAT) return OctreeDrawMode.SPLAT;
-    if(drawMode == DrawMode.OCTREE_RESOLVE) return OctreeDrawMode.RESOLVE;
-    if(drawMode == DrawMode.OCTREE_RAY_MARCH) return OctreeDrawMode.RAY_MARCH;
-    if(drawMode == DrawMode.OCTREE_DEBUG) return OctreeDrawMode.DEBUG;
-    return null;
+    const view = LIGHTMAP_VIEWS[drawMode];
+    return view !== undefined && view != VirtualLightmapView.LIGHTMAP;
   }
 }

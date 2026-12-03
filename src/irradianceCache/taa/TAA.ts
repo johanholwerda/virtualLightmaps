@@ -15,7 +15,7 @@ import shader from './taa.wgsl?raw';
 //the camera, only while the TAA is used: disabled the camera has no jitter
 export default class TAA {
   public enabled!: ParamBool;
-  //the image of the draw mode, the TAA resolves it into the history. With depth: the octree ray march draws a mesh
+  //the image of the draw mode, the TAA resolves it into the history
   public readonly source: RenderTexture;
   private renderer: Renderer;
   private material: VertexFragmentShader;

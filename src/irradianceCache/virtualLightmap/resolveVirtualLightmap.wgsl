@@ -17,14 +17,9 @@ struct Uniforms {
 	searchCount : u32,
 	//the paths the coarser level counts as in the lighting shown for a level, see combine
 	ancestorWeight : f32,
-	showHoles : f32,
-	showLevels : f32,
-	showTiles : f32,
-	//the texels that are not resolved yet in yellow, of the visibility or of the indirect light
-	showConverging : f32,
+	//what is drawn: the lit scene, a part of its light or a debug view, one of the VIEW_ constants
+	view : f32,
 	accumulationMax : f32,
-	//the lightmap itself instead of the scene, see getLightmapColor
-	showLightmap : f32,
 	//a pixel reads 1 of the 2 levels around its level instead of both, see getLightingStochastic. Only with the TAA pass
 	stochasticLevel : f32,
 	//for the noise of stochasticLevel, and the parity of the counts in traceArgs
@@ -33,9 +28,7 @@ struct Uniforms {
 	showTraceSamplesMax : f32,
 	//the cells that can trace per frame, see VirtualLightmap.update
 	traceCellsMax : f32,
-	//only the feed tiles instead of the lighting, see getFeedColor
-	showFeedTiles : f32,
-	//of the update, for showFeedTiles: the paths a feed texel holds and its size, see getFeedLevel
+	//of the update, for VIEW_FEED_TILES: the paths a feed texel holds and its size, see getFeedLevel
 	rayFeedPaths : f32,
 	feedTexelSize : f32,
 	//for rayTraceScene.wgsl, see Scene.bind. lightDirection also for the sun, see getSunLighting in virtualLightmap.wgsl
@@ -55,8 +48,6 @@ struct Uniforms {
 	refineVisibility : f32,
 	//the levels below the texels of the pixel of the finest visibility, see getVisibilityLevel
 	refineLevels : f32,
-	//the pixels with a fine visibility texel in cyan, see getPixelVisibility
-	showFineVisibility : f32,
 	//angular radius of the sun, for getPixelShadow
 	sunRadius : f32,
 	//1: the pixels whose texels varied trace their own shadow rays, see getPixelShadow
@@ -64,6 +55,33 @@ struct Uniforms {
 	//the shadow rays of such a pixel per frame
 	pixelShadowSamples : f32,
 }
+
+//the values of uniforms.view, see VirtualLightmapView in VirtualLightmap.ts
+//the scene lit by the indirect light and the sun
+const VIEW_FULL = 0u;
+//lit by the indirect light only, or by the sun only: together they are VIEW_FULL
+const VIEW_INDIRECT = 1u;
+const VIEW_DIRECT = 2u;
+//the light of VIEW_FULL without the albedo
+const VIEW_LIGHTING = 3u;
+//the visibility of the sun as it is, white where it is lit, without the cosine and the color of the sun
+const VIEW_SUN_VISIBILITY = 4u;
+//over VIEW_FULL: the tiles of the level of the pixel in a color each, their texels as a checkerboard
+const VIEW_TILES = 5u;
+//over VIEW_FULL: the level of the pixel in a color
+const VIEW_LEVELS = 6u;
+//over VIEW_FULL: the texels that still take samples, that hold less than accumulationMax, of the visibility or of the
+//indirect light, in yellow
+const VIEW_CONVERGING = 7u;
+//over VIEW_FULL: the pixels whose visibility is of a fine texel (see refineVisibility) in cyan, the ones that trace
+//their own shadow rays (see getPixelShadow) in orange
+const VIEW_FINE_VISIBILITY = 8u;
+//over VIEW_FULL: the pixels no texel covers in red, the ones without visibility of the sun in magenta
+const VIEW_HOLES = 9u;
+//only the feed tiles instead of the lighting, see getFeedColor
+const VIEW_FEED_TILES = 10u;
+//the lightmap itself instead of the scene, see getLightmapColor
+const VIEW_LIGHTMAP = 11u;
 
 struct VertexInput {
   @location(0) position : vec3<f32>,
@@ -340,7 +358,7 @@ fn getVisibilityLevel(levelF: f32) -> f32 {
 }
 
 //the visibility texel of the pixel at the level of its texels, or the finest of its fine texels that has samples: rgb
-//and the samples it holds. For showConverging and showFineVisibility. fine: it is a fine texel
+//and the samples it holds. For VIEW_CONVERGING and VIEW_FINE_VISIBILITY. fine: it is a fine texel
 struct PixelVisibility {
 	visibility : vec4<f32>,
 	fine : bool,
@@ -492,11 +510,11 @@ fn getTraceLoadColor(p: vec2<f32>, side: f32) -> vec3<f32> {
 	return vec3(wanted / max(uniforms.traceCellsMax, 1.));
 }
 
-//the unlit albedo of showFeedTiles
+//the unlit albedo of VIEW_FEED_TILES
 const FEED_UNLIT = .04;
 
 /*
-showFeedTiles: the lighting of the feed texel of the pixel, the one a ray that hits here ends in or feeds when the
+VIEW_FEED_TILES: the lighting of the feed texel of the pixel, the one a ray that hits here ends in or feeds when the
 tiles of the cells have no lighting (see getCachedLighting in updateVirtualLightmap.wgsl). The texel as it is, not
 interpolated, so its size shows.
 -no feed texel, or one without paths: the albedo unlit, dark
@@ -534,7 +552,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 			return vec4(getTraceLoadColor(p, side), 1.);
 		}
 	}
-	if(uniforms.showLightmap > .5){
+	let view = u32(uniforms.view);
+	if(view == VIEW_LIGHTMAP){
 		return vec4(getLightmapColor(input.uv), 1.);
 	}
 	let coord = vec2<u32>(input.uv * uniforms.resolution);
@@ -552,7 +571,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	let surface = getSurface(model.x, model.y, worldPosition, normalDepth.xyz);
 
 	let levelF = getLevel(worldPosition, normalDepth.xyz);
-	if(uniforms.showFeedTiles > .5){
+	if(view == VIEW_FEED_TILES){
 		return vec4(getFeedColor(surface, albedo.xyz), 1.);
 	}
 	//the indirect light at the level of the texels of the pixel (see getIndirectLevel), the visibility of the sun at
@@ -573,7 +592,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	}
 	let texelLighting = getLevelLighting(surface, indirectLevel, noise, false);
 	let lighting = texelLighting.lighting;
-	//no texel yet, only the case for a few frames after a reset or a disocclusion: the albedo with a dim light, like resolveSpatialHash.wgsl
+	//the sun visibility as it is, half where it has none yet
+	if(view == VIEW_SUN_VISIBILITY){
+		return vec4(select(vec3(.5), visibility.rgb, visibility.w > 0.), 1.);
+	}
+	//no texel yet, only the case for a few frames after a reset or a disocclusion: the albedo with a dim light
 	var l = vec3(.5);
 	if(lighting.w > 0.){
 		let ns = loadShadingNormal(shadingNormalTexture, coord);
@@ -587,22 +610,32 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 		//the sun with the cosine of the shading normal, so the normal maps show per pixel. Where the surface itself faces
 		//away from the sun the visibility is 0, see getSeededSunVisibility in pathTrace.wgsl. Half where it has none yet.
 		//Combined like combineLighting of pathTrace.wgsl
+		//the parts the mix weighs, so VIEW_INDIRECT and VIEW_DIRECT add up to VIEW_FULL
 		let sun = getSunLighting(ns, select(vec3(.5), visibility.rgb, visibility.w > 0.));
-		l = mix(indirect, sun, uniforms.directionalProbability);
+		if(view == VIEW_INDIRECT){
+			l = indirect * (1. - uniforms.directionalProbability);
+		}else if(view == VIEW_DIRECT){
+			l = sun * uniforms.directionalProbability;
+		}else{
+			l = mix(indirect, sun, uniforms.directionalProbability);
+		}
 	}
 	//the lighting has no albedo, see getLighting in pathTrace.wgsl
+	if(view == VIEW_LIGHTING){
+		return vec4(toneMap(l * uniforms.exposure), 1.);
+	}
 	var c = toneMap(albedo.xyz * l * uniforms.exposure);
-	if(uniforms.showHoles > .5 && lighting.w == 0.){
+	if(view == VIEW_HOLES && lighting.w == 0.){
 		c = vec3(1., 0., 0.);
-	}else if(uniforms.showHoles > .5 && visibility.w == 0.){
+	}else if(view == VIEW_HOLES && visibility.w == 0.){
 		c = vec3(1., 0., 1.);
 	}
 	let level = u32(levelF);
-	if(uniforms.showLevels > .5){
+	if(view == VIEW_LEVELS){
 		c = mix(c, fract(vec3(f32(level)) * vec3(.31, .57, .73)), .5);
 	}
 	//the tiles of the level of the pixel, and its texels as a checkerboard
-	if(uniforms.showTiles > .5){
+	if(view == VIEW_TILES){
 		let texel = getTexel(surface, level);
 		let tile = texel / TILE_SIZE;
 		let tileColor = vec3<f32>((vec3(tileHash(tile.x ^ tileHash(tile.y ^ tileHash(surface.id)))) >> vec3(0u, 8u, 16u)) & vec3(255u)) / 255.;
@@ -610,14 +643,14 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	}
 	//the pixels whose visibility is of a fine texel (see getFineTexels in updateVirtualLightmap.wgsl) in cyan, the ones
 	//that trace their own shadow rays (see getPixelShadow) in orange
-	if(uniforms.showFineVisibility > .5){
+	if(view == VIEW_FINE_VISIBILITY){
 		if(traced){
 			c = mix(c, vec3(1., .5, 0.), .5);
 		}else if(getPixelVisibility(surface, levelF).fine){
 			c = mix(c, vec3(0., 1., 1.), .5);
 		}
 	}
-	if(uniforms.showConverging > .5){
+	if(view == VIEW_CONVERGING){
 		//the visibility texel of the pixel, and its indirect texel
 		let pixelVisibility = getPixelVisibility(surface, levelF).visibility;
 		let indirectLevel = u32(getIndirectLevel(levelF));

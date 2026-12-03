@@ -21,7 +21,7 @@ const TILE_NONE = 0xFFFFFFFFu;
 const LEVEL_MAX = 20u;
 //a bit of the level in the key of the tiles that the rays feed, see getCachedLighting in updateVirtualLightmap.wgsl. So
 //those are other tiles than the ones of the cells, at the same level of the same face: the resolve and the cells never
-//find them. Only showFeedTiles of the resolve looks them up
+//find them. Only VIEW_FEED_TILES of the resolve looks them up
 const FEED_LEVEL = 0x100u;
 
 //a point on a face of a model. Every primitive has 6 faces and a mesh a face per UV island (chart), which are the charts
