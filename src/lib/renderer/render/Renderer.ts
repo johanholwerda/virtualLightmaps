@@ -199,6 +199,8 @@ export default class Renderer {
 
     // Request max buffer size to handle Chrome/Dawn staging buffer requirements
     this.options.requiredLimits.maxBufferSize = adapter.limits.maxBufferSize;
+    //the default is 128 MiB; large storage buffers (e.g. the virtual lightmap at max quality) need more
+    this.options.requiredLimits.maxStorageBufferBindingSize = adapter.limits.maxStorageBufferBindingSize;
 
     this.options.requiredLimits = this.checkRequiredLimitsAgainstAdapterLimits(adapter, this.options.requiredLimits);
 
