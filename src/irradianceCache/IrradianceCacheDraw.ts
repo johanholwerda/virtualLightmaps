@@ -143,7 +143,8 @@ export default class IrradianceCacheDraw {
       this.sceneRendererForward.material,
       this.indirectLightingOctree.updateShader,
       this.spatialHash.updateShader,
-      this.virtualLightmap.updateShader,
+      //all its passes: visibility_main traces the sun too, the claim pass uses sunRadius for the shadow of a dragged model
+      ...this.virtualLightmap.updateShaders,
       this.reprojectAndFill.fillShader,
       this.temporalAccumulation.fillShader,
       this.temporalAccumulateHalfRes.accumulateShader

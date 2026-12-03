@@ -709,8 +709,9 @@ export default class Renderer {
     this.prepareDispatch(shader).dispatchWorkgroups(groupCountX, groupCountY, groupCountZ);
   }
 
-  public dispatchComputeIndirect(shader: ComputeShader, indirectBuffer: GPUBuffer) {
-    this.prepareDispatch(shader).dispatchWorkgroupsIndirect(indirectBuffer, 0);
+  //indirectOffset: in bytes, where the 3 workgroup counts are in indirectBuffer, a multiple of 4
+  public dispatchComputeIndirect(shader: ComputeShader, indirectBuffer: GPUBuffer, indirectOffset = 0) {
+    this.prepareDispatch(shader).dispatchWorkgroupsIndirect(indirectBuffer, indirectOffset);
   }
 
   public copyTextureToTexture(source: GPUTexture, destination: GPUTexture, sourceMipLevel: number = 0, destinationMipLevel: number = 0) {

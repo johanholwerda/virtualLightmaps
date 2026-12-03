@@ -51,8 +51,10 @@ the diffuse lighting cached in a lightmap of a fixed size, which only holds what
  of a hash map on (face, level, tile), so finding the texels of a pixel is 1 lookup for the whole tile
 -a tile that is out of view keeps its place and its lighting, until another tile needs the place: then a tile that was
  unused for long makes room, see findOrInsert in updateVirtualLightmap.wgsl
--a texel holds its indirect light and the visibility of the sun apart, with their own history while the light changes.
- The resolve adds the sun with the cosine of the shading normal of every pixel, see texelExtraBuffer in updateVirtualLightmap.wgsl
+-a texel holds its indirect light and the visibility of the sun apart, each with its own count and its own history while
+ the light changes. The resolve adds the sun with the cosine of the shading normal of every pixel, see texelExtraBuffer in
+ updateVirtualLightmap.wgsl. A pixel reads the indirect light indirectLevelOffset levels coarser than the visibility:
+ it changes slower over a surface, and its paths are most of the cost, so a level coarser is a quarter of it
 The update is like the one of SpatialHash: a random pixel per screen cell gets sampleCount paths, which end in the cached lighting
 of their first hit, and the result is accumulated in the texel of the pixel and in the texels of the coarser levels above it.
 But only 1 cell per texel traces per frame, the winner of a random bid, and a texel that holds accumulationMax paths takes no
@@ -62,12 +64,15 @@ The resolve interpolates the 4 nearest texels of 2 levels, see resolveVirtualLig
  */
 export default class VirtualLightmap {
   private renderer: Renderer;
-  //the passes of the update, see claim_main in updateVirtualLightmap.wgsl. updateShader traces the paths
+  //the passes of the update, see claim_main in updateVirtualLightmap.wgsl. updateShader traces the paths,
+  //visibilityShader the sun visibility of the cells that trace no paths
   private claimShader: ComputeShader;
   private selectShader: ComputeShader;
   public updateShader: ComputeShader;
+  private visibilityShader: ComputeShader;
   private refreshShader: ComputeShader;
-  private updateShaders: ComputeShader[];
+  //all the update passes: they share the uniforms of the path tracer, see IrradianceCacheDraw
+  public readonly updateShaders: ComputeShader[];
   private resolveMaterial: VertexFragmentShader;
   //the buffers that follow the size of the lightmap, see createLightmapBuffers
   private tileBuffer!: GPUBuffer;
@@ -76,17 +81,21 @@ export default class VirtualLightmap {
   //per texel the sun visibility, and with directional how its indirect light changes with the normal. See
   //texelExtraBuffer in updateVirtualLightmap.wgsl
   private texelExtraBuffer!: GPUBuffer;
-  //per texel the highest bid of this frame
+  //per texel the highest bids of this frame, of its visibility and of its indirect light
   private claimBuffer!: GPUBuffer;
-  //the cells that trace this frame, and after those per screen cell the texel it bids on (from the claim pass to the
-  //select pass): 2 slots per screen cell. Grows with the resolution
+  //the cells that trace paths this frame, the ones that trace only visibility, and per screen cell the 2 texels it bids
+  //on (from the claim pass to the select pass): 4 slots per screen cell. Grows with the resolution
   private traceCellsBuffer: GPUBuffer | null = null;
   //the workgroups of the trace pass and the cell count, written by the select pass. Then the cells that wanted to trace,
-  //of the even and of the odd frames, and the tile slots in use: see traceArgs in updateVirtualLightmap.wgsl. An evicted
-  //tile is replaced, so only the inserts in empty slots count
+  //of the even and of the odd frames, the tile slots in use, and the cell count and the workgroups of the visibility
+  //pass: see traceArgs in updateVirtualLightmap.wgsl. An evicted tile is replaced, so only the inserts in empty slots count
   private traceArgsBuffer: GPUBuffer;
-  //a copy of traceArgsBuffer: a buffer can't be the indirect buffer and storage of the same dispatch
+  //a copy of the workgroups of traceArgsBuffer, of the trace pass and at byte 16 of the visibility pass: a buffer can't
+  //be the indirect buffer and storage of the same dispatch
   private traceIndirectBuffer: GPUBuffer;
+  //the workgroups of the visibility pass in traceArgsBuffer and in traceIndirectBuffer, in bytes
+  private readonly visibilityArgsOffset = 32;
+  private readonly visibilityIndirectOffset = 16;
   //the texels along a side of the lightmap, the LIGHTMAP_SIZE constant of the shaders. Set by sizeParam, which recreates
   //the buffers and resets the lightmap, see createLightmapBuffers
   public size = 4096;
@@ -127,6 +136,7 @@ export default class VirtualLightmap {
   private reset = true;
   private scene!: Scene;
   private accumulationMax!: ParamFloat;
+  private directAccumulationMax!: ParamInt;
   private sampleCount!: ParamInt;
   private traceSamplesMax!: ParamInt;
   private changeFrames!: ParamFloat;
@@ -162,8 +172,9 @@ export default class VirtualLightmap {
     this.claimShader = new ComputeShader(this.renderer, 'claimVirtualLightmap', updateVirtualLightmap, {includes, kernel: 'claim_main'});
     this.selectShader = new ComputeShader(this.renderer, 'selectVirtualLightmap', updateVirtualLightmap, {includes, kernel: 'select_main'});
     this.updateShader = new ComputeShader(this.renderer, 'updateVirtualLightmap', updateVirtualLightmap, {includes, kernel: 'trace_main'});
+    this.visibilityShader = new ComputeShader(this.renderer, 'visibilityVirtualLightmap', updateVirtualLightmap, {includes, kernel: 'visibility_main'});
     this.refreshShader = new ComputeShader(this.renderer, 'refreshVirtualLightmap', updateVirtualLightmap, {includes, kernel: 'refresh_main'});
-    this.updateShaders = [this.claimShader, this.selectShader, this.updateShader, this.refreshShader];
+    this.updateShaders = [this.claimShader, this.selectShader, this.updateShader, this.visibilityShader, this.refreshShader];
     this.updateShaders.forEach(s => {
       s.setConstant('WORK_GROUP_SIZE_X', this.workGroupSizeX);
       s.setConstant('WORK_GROUP_SIZE_Y', this.workGroupSizeY);
@@ -182,8 +193,8 @@ export default class VirtualLightmap {
     });
     this.createLightmapBuffers();
 
-    this.traceArgsBuffer = this.renderer.createBuffer(32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
-    this.traceIndirectBuffer = this.renderer.createBuffer(16, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST);
+    this.traceArgsBuffer = this.renderer.createBuffer(48, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+    this.traceIndirectBuffer = this.renderer.createBuffer(32, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST);
     this.updateShaders.forEach(s => s.setBuffer('traceArgs', this.traceArgsBuffer));
     //read by the resolve for showTraceSamplesMax, on the gpu: no readback that waits for the frame
     this.resolveMaterial.setBuffer('traceArgs', this.traceArgsBuffer);
@@ -206,7 +217,8 @@ export default class VirtualLightmap {
     //a word per texel for the visibility, a second one with directional for the gradient: 128 MB at 4096 then, the
     //default limit of a storage binding, like lightingBuffer. See getTexelExtraIndex in virtualLightmap.wgsl
     this.texelExtraBuffer = this.renderer.createBuffer(this.size * this.size * (this.directional ? 8 : 4), GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-    this.claimBuffer = this.renderer.createBuffer(this.size * this.size * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    //2 words per texel: 128 MB at 4096, the default limit of a storage binding
+    this.claimBuffer = this.renderer.createBuffer(this.size * this.size * 8, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
 
     [...this.updateShaders, this.resolveMaterial].forEach(s => {
       s.setConstant('LIGHTMAP_SIZE', this.size);
@@ -263,6 +275,13 @@ export default class VirtualLightmap {
     //shading normal, so the bumps only show where the texels are smaller than them. Takes a word more per texel. A
     //change compiles the shaders again and starts the lightmap over. See getRelighting in resolveVirtualLightmap.wgsl
     this.directionalParam = pgShared.addParamBool('directional', this.directional);
+    //the levels the texels of the indirect light are coarser than those of the visibility of the sun: at 1 they are
+    //twice the size, so a quarter of them, which take a quarter of the paths. The indirect light changes slower over a
+    //surface than the shadows. 0: the same texels. See getCellTexels in updateVirtualLightmap.wgsl
+    pgShared.addParamInt('indirectLevelOffset', 1, 0, 2, pgSharedParams);
+    //accumulationMax of the visibility of the sun, in samples (of traceLanes sun rays): a texel that holds them takes no
+    //more while the light doesn't change. At most 255, the count has 8 bits. The resolve too, for its gather
+    this.directAccumulationMax = pgShared.addParamInt('directAccumulationMax', 64, 4, 255, pgSharedParams);
     this.tileCountLog = pgShared.addLog('tiles: 0');
     pgShared.collapsed = true;
 
@@ -330,7 +349,7 @@ export default class VirtualLightmap {
     this.evictFirstParam = pgUpdate.addParamBool('evictFirst', false);
     //the frames of light a texel holds while the light changes (the day cycle), instead of accumulationMax paths: lower
     //follows the light closer, higher is less noisy. Also the frames a tile can be out of view before its lighting
-    //counts for less when it comes back. See getChangingCountMax and markUsed in updateVirtualLightmap.wgsl
+    //counts for less when it comes back. See getChangingSamples and markUsed in updateVirtualLightmap.wgsl
     this.changeFrames = pgUpdate.addParamFloat('changeFrames', 30, 4, 120, params2);
     //changeFrames for the sun visibility of the texels, at most changeFrames: their indirect light and their sun have
     //their own history. Lower follows a moving shadow closer, higher is less noise in its penumbra. See getCountMax in
@@ -356,7 +375,9 @@ export default class VirtualLightmap {
     //it to the same blend, so only when that pass runs (see draw). About 1.5 times faster, see getLightingStochastic in
     //resolveVirtualLightmap.wgsl
     this.stochasticLevels = pgResolve.addParamBool('stochasticLevels', true);
-    //the pixels no texel covers in red
+    //ancestorWeight for the visibility of the sun, in samples (of traceLanes sun rays)
+    pgResolve.addParamFloat('visibilityAncestorWeight', 4, 0, 64, pgResolveParams);
+    //the pixels no texel covers in red, the ones without visibility of the sun in magenta
     pgResolve.addParamBool('showHoles', false, pgResolveParams);
     pgResolve.addParamBool('showLevels', false, pgResolveParams);
     //the tiles in a color each, their texels as a checkerboard
@@ -429,9 +450,9 @@ export default class VirtualLightmap {
     const countX = Math.ceil(gBuffer.width / (this.workGroupSizeX * this.cellSize));
     const countY = Math.ceil(gBuffer.height / (this.workGroupSizeY * this.cellSize));
     const cellCount = countX * this.workGroupSizeX * countY * this.workGroupSizeY;
-    if(!this.traceCellsBuffer || this.traceCellsBuffer.size < cellCount * 8){
+    if(!this.traceCellsBuffer || this.traceCellsBuffer.size < cellCount * 16){
       this.traceCellsBuffer?.destroy();
-      this.traceCellsBuffer = this.renderer.createBuffer(cellCount * 8, GPUBufferUsage.STORAGE);
+      this.traceCellsBuffer = this.renderer.createBuffer(cellCount * 16, GPUBufferUsage.STORAGE);
       this.updateShaders.forEach(s => s.setBuffer('traceCells', this.traceCellsBuffer!));
     }
 
@@ -479,14 +500,18 @@ export default class VirtualLightmap {
     }
     this.sunChanging = sunChanging;
 
-    //the args of the trace pass and the wanted count of this frame. The one of the previous frame stays, for select_main
+    //the args of the trace pass, the wanted count of this frame, and the count and the args of the visibility pass. The
+    //wanted count of the previous frame stays, for select_main
     const wantedIndex = 4 + (frame & 1);
     this.renderer.clearBuffer(this.traceArgsBuffer, 0, 16);
     this.renderer.clearBuffer(this.traceArgsBuffer, wantedIndex * 4, 4);
+    this.renderer.clearBuffer(this.traceArgsBuffer, 7 * 4, 4 + 16);
     this.renderer.dispatchCompute(this.claimShader, countX, countY, 1);
     this.renderer.dispatchCompute(this.selectShader, countX, countY, 1);
     this.renderer.copyBufferToBuffer(this.traceArgsBuffer, this.traceIndirectBuffer, 0, 0, 16);
+    this.renderer.copyBufferToBuffer(this.traceArgsBuffer, this.traceIndirectBuffer, this.visibilityArgsOffset, this.visibilityIndirectOffset, 16);
     this.renderer.dispatchComputeIndirect(this.updateShader, this.traceIndirectBuffer);
+    this.renderer.dispatchComputeIndirect(this.visibilityShader, this.traceIndirectBuffer, this.visibilityIndirectOffset);
 
     //the used slots of the lightmap
     if(this.renderer.time.frameNumber % 30 == 0 && !this.tileCountReading){
@@ -498,7 +523,7 @@ export default class VirtualLightmap {
         //that is over traceSamplesMax
         //and the wanted ones as a part of traceCellsMax: over 1 is limited by traceSamplesMax
         const wanted = traceArgs[wantedIndex];
-        this.tileCountLog.setValue(`tiles: ${count} / ${this.tileCount} (${(count / this.tileCount * 100).toFixed(1)}%), tracing: ${Math.min(traceArgs[3], traceCellsMax)} of ${wanted} / ${cellCount} cells, traceSamplesMax: ${(wanted / traceCellsMax).toFixed(2)}`);
+        this.tileCountLog.setValue(`tiles: ${count} / ${this.tileCount} (${(count / this.tileCount * 100).toFixed(1)}%), tracing: ${Math.min(traceArgs[3], traceCellsMax)} of ${wanted} / ${cellCount} cells, visibility only: ${traceArgs[7]}, traceSamplesMax: ${(wanted / traceCellsMax).toFixed(2)}`);
         this.tileCountReading = false;
       });
     }
@@ -637,6 +662,9 @@ export default class VirtualLightmap {
     const count = Math.max(1, Math.floor(this.accumulationMax.value * this.refreshFraction));
     this.refreshShader.setFloat('refreshCount', count);
     this.refreshShader.setFloat('refreshCountIdle', second ? Math.max(1, Math.floor(count * this.refreshFraction)) : count);
+    //the visibility the first time only: it held the samples of directChangeFrames while the light changed, so its
+    //lag is short. 255 leaves it as it is
+    this.refreshShader.setFloat('refreshVisibilityCount', second ? 255 : Math.max(1, Math.floor(this.directAccumulationMax.value * this.refreshFraction)));
     this.renderer.dispatchCompute(this.refreshShader, this.size / this.workGroupSizeX, this.size / this.workGroupSizeY, 1);
   }
 

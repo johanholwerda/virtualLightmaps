@@ -52,7 +52,7 @@ struct Uniforms {
 	searchCount : u32,
 	//the threads of trace_main per cell, a divisor of TRACE_GROUP_SIZE. Follows sampleCount, see VirtualLightmap.getTraceLanes
 	traceLanes : u32,
-	//the frames of light a texel holds while the light changes, at every level: see getChangingCountMax
+	//the frames of light a texel holds while the light changes, at every level: see getChangingSamples
 	changeFrames : f32,
 	//the screen height as a part of the one pixelSize is for
 	pixelScale : f32,
@@ -97,6 +97,12 @@ struct Uniforms {
 	feedRefresh : f32,
 	//changeFrames for the sun visibility of a texel, see getCountMax
 	directChangeFrames : f32,
+	//the levels the texels of the indirect light of a cell are coarser than those of its visibility, see getCellTexels
+	indirectLevelOffset : u32,
+	//accumulationMax of the visibility, in samples: a texel that holds them takes no more while the light doesn't change
+	directAccumulationMax : f32,
+	//the samples of visibility a resolved texel goes back to when the light stops changing, see refresh_main
+	refreshVisibilityCount : f32,
 }
 
 const DRAG_STROKE_COUNT = 4u;
@@ -132,11 +138,13 @@ the paths read it
 @group(0) @binding(3) var<storage, read_write> lightingBuffer : array<atomic<u32>>;
 /*
 per texel what lightingBuffer has no room for, at getTexelExtraIndex (virtualLightmap.wgsl):
--the sun visibility, the running average of getSeededSunVisibility (pathTrace.wgsl) with the weights of the lighting
- (see addTexelSample), packed by packVisibility. The resolve lights a pixel with it and the cosine of its own shading
+-the sun visibility, the running average of getSeededSunVisibility (pathTrace.wgsl) and the samples it holds, packed
+ by packVisibility, see addVisibilitySample. The resolve lights a pixel with it and the cosine of its own shading
  normal (see getSunLighting), so the sun shows the normal maps per pixel at any texel size, its color can change
  without the texels having to follow, and it can have a shorter history than the indirect light while the light
- changes, see getCountMax. Not for the feed texels
+ changes, see getCountMax. With a count of its own, as the cells of a level sample the visibility of its texels and
+ the indirect light of the texels indirectLevelOffset levels coarser: the indirect light changes slower over a
+ surface, its texels can be larger. Not for the feed texels
 -then with DIRECTIONAL_LIGHTMAP the gradient of the indirect light, how the irradiance changes when the normal tilts.
 For the resolve to light every pixel with its own normal (see getRelighting in resolveVirtualLightmap.wgsl), so the
 normal maps show at any texel size.
@@ -161,20 +169,23 @@ cleared then, so a feed tile, which never writes it, has none: showLightmap of t
 //the normal with the normal maps that the paths of a cell start around, see includes/gBuffer.wgsl
 @group(0) @binding(8) var shadingNormalTexture: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read> bvhBuffer : array<BVHNode>;
-//per texel: the highest bid of the cells that sample it this frame, see claim_main. Its frame is also when the texel was
-//last sampled, see resetStaleTexel
+//per texel 2 words: the highest bid of the cells that sample its visibility this frame, then of the ones that trace its
+//indirect light, see claim_main and getClaimIndex. Their frame is also when the texel was last sampled, see resetStaleTexel
 @group(0) @binding(11) var<storage, read_write> claimBuffer : array<atomic<u32>>;
-//2 lists with a slot per cell, in the 1 buffer as the shader is at the limit of 10 storage buffers.
-//-first the cells that won the bid of their texel, x | y << 16
-//-then per cell the texel it bids on this frame (a texel index of getTexelIndex), TILE_NONE when it has none. From
-// claim_main to select_main, which then doesn't have to look up the texel again. See getCellTexelSlot
+//4 lists with a slot per cell, in the 1 buffer as the shader is at the limit of 10 storage buffers. See getCellSlot
+//-the cells that trace paths, that won the bid of their indirect texel, x | y << 16
+//-the cells that only trace the visibility of the sun, that won the bid of their visibility texel only
+//-per cell the texel it bids on for its visibility this frame (a texel index of getTexelIndex), TILE_NONE when it has
+// none. From claim_main to select_main and the trace passes, which then don't have to look up the texel again
+//-the same for its indirect light
 @group(0) @binding(12) var<storage, read_write> traceCells : array<u32>;
-//the workgroups of trace_main (x, y, z) and the count of traceCells. Copied to the indirect buffer, which can't be bound
-//as storage in the same dispatch.
-//4 and 5: the cells that won the bid of their texel, of the even and of the odd frames. So of this frame and of the
-//previous one, which select_main uses to stay within traceCellsMax.
-//6: the tile slots in use, for the log. Here as the shader is at the limit of storage buffers
-@group(0) @binding(13) var<storage, read_write> traceArgs : array<atomic<u32>, 8>;
+//0 to 2 the workgroups of trace_main (x, y, z), 3 the count of its cells. Copied to the indirect buffer, which can't be
+//bound as storage in the same dispatch.
+//4 and 5: the cells that won the bid of their indirect texel, of the even and of the odd frames. So of this frame and
+//of the previous one, which select_main uses to stay within traceCellsMax.
+//6: the tile slots in use, for the log. Here as the shader is at the limit of storage buffers.
+//7 the count of the cells of visibility_main, 8 to 10 its workgroups
+@group(0) @binding(13) var<storage, read_write> traceArgs : array<atomic<u32>, 12>;
 
 //the frames the light changed in since a tile was last used, in lastUsed: a tile only gets samples while it is in view,
 //so this is how far its lighting is behind. 0 when the light never changed, so then nothing here does anything
@@ -189,16 +200,30 @@ var<private> cellNormal: vec3<f32>;
 var<private> cellModel: u32;
 
 //the path counts of the texels of a tile times scale, at least 1 so they keep their lighting as a start. The texels then
-//follow the new samples fast, and the resolve shows the coarser level until they have some (see combine)
+//follow the new samples fast, and the resolve shows the coarser level until they have some (see combine). The same
+//for the samples of their visibility
 fn ageTile(tileIndex: u32, scale: f32) {
-	let start = tileIndex * TILE_SIZE * TILE_SIZE * 2u;
+	let start = tileIndex * TILE_SIZE * TILE_SIZE;
 	for(var t = 0u; t < TILE_SIZE * TILE_SIZE; t++){
 		//blue and the count
-		let ba = &lightingBuffer[start + t * 2u + 1u];
+		let ba = &lightingBuffer[(start + t) * 2u + 1u];
 		let v = unpack2x16float(atomicLoad(ba));
 		if(v.y > 1.){
 			atomicStore(ba, pack2x16float(vec2(v.x, max(v.y * scale, 1.))));
 		}
+		scaleVisibilityCount(start + t, scale, 1.);
+	}
+}
+
+//the sample count of the visibility of a texel times scale, at least countMin. Not atomic with the samples that are
+//added meanwhile: one of them can get lost, like the lighting of ageTile
+fn scaleVisibilityCount(index: u32, scale: f32, countMin: f32) {
+	let word = &texelExtraBuffer[getTexelExtraIndex(index)];
+	let v = atomicLoad(word);
+	let count = f32(v >> 24u);
+	let scaled = max(floor(count * scale), countMin);
+	if(count > scaled){
+		atomicStore(word, (v & 0xFFFFFFu) | (u32(scaled) << 24u));
 	}
 }
 
@@ -367,12 +392,14 @@ the frames a cell picks a pixel in it, a texel of the level above gets those of 
 level followed the light 4 times faster per level, and within a level the texels that are small on screen were slower
 than the large ones. The resolve blends 2 levels, so a moving shadow showed as copies of itself, the fresh one in the
 blocks of the coarser texels.
-Now every texel holds changeFrames frames of light: the fine texel the paths below, a coarser one 4 times that per
+Now every texel holds changeFrames frames of light: the fine texel the samples below, a coarser one 4 times that per
 level (see trace_main), so they all are as far behind.
-frames: changeFrames, or directChangeFrames for the sun visibility
+In samples, a sample of a cell is sampleCount paths. frames: changeFrames, or directChangeFrames for the sun
+visibility. levelOffset: of the texel, from the level of the point: indirectLevelOffset for the indirect light, its
+texels get the samples of every cell that covers them
  */
-fn getChangingCountMax(point: CellPoint, frames: f32) -> f32 {
-	let level = u32(getLevel(point.worldPosition, point.n));
+fn getChangingSamples(point: CellPoint, frames: f32, levelOffset: u32) -> f32 {
+	let level = u32(getLevel(point.worldPosition, point.n)) + levelOffset;
 	let toCamera = uniforms.cameraPosition - point.worldPosition;
 	let d = max(length(toCamera), 1e-6);
 	//the screen pixels the texel covers: less along the view direction at an angle
@@ -380,7 +407,7 @@ fn getChangingCountMax(point: CellPoint, frames: f32) -> f32 {
 	let area = texelPixels * texelPixels * abs(dot(point.n, toCamera)) / d;
 	//the chance per frame that a cell picks a pixel in the texel: 1 of the pixels of a cell per frame
 	let rate = min(area / f32(CELL_SIZE * CELL_SIZE), 1.);
-	return f32(uniforms.sampleCount) * max(frames * rate, CHANGING_SAMPLES_MIN);
+	return max(frames * rate, CHANGING_SAMPLES_MIN);
 }
 
 /*
@@ -457,30 +484,37 @@ fn getStrokeInfluence(p: vec3<f32>, n: vec3<f32>, model: u32, lastSampled: u32) 
 	return influence;
 }
 
-//the most paths the texel of a cell holds. direct: the paths its sun visibility averages at most, at most count: see
-//addTexelSample. levels: a coarser texel holds 4 times both per level, see trace_main
+/*
+the most paths the indirect texel of a cell holds (count), and the most samples its visibility texel holds (direct).
+levels, directLevels: they are held below their maximum, by a change of the light, and a coarser texel holds 4 times
+that per level, see trace_main
+ */
 struct CountMax {
 	count : f32,
-	direct : f32,
 	levels : bool,
+	direct : f32,
+	directLevels : bool,
 }
 
 /*
--accumulationMax, a texel that holds them is resolved and takes no more
--while the sun moves the paths of changeFrames frames, see getChangingCountMax
+-accumulationMax paths, directAccumulationMax samples of visibility: a texel that holds them is resolved and takes no more
+-while the sun moves the samples of changeFrames frames, see getChangingSamples
 -while a model is dragged those too, but only where it has influence: divided by the influence, so less of it is a
- longer history, up to accumulationMax where the texel is as without the drag. The rest of the scene stays resolved
- and traces nothing. After the drag the texels there are reset, see resetStaleTexel
+ longer history, up to the maximum where the texel is as without the drag. The rest of the scene stays resolved and
+ traces nothing. After the drag the texels there are reset, see resetStaleTexel
 The sun visibility the same with directChangeFrames: a shadow that moves is sharp and needs few samples, the indirect
 light changes slowly and is noisy. With 1 history for both the shadows trailed copies of themselves, or the bounce
 light was noisy
  */
 fn getCountMax(point: CellPoint) -> CountMax {
+	let paths = f32(uniforms.sampleCount);
+	let directFrames = min(uniforms.directChangeFrames, uniforms.changeFrames);
+	let offset = getIndirectOffset();
 	if(uniforms.lightChanging != 0u){
-		let count = getChangingCountMax(point, uniforms.changeFrames);
-		return CountMax(count, min(getChangingCountMax(point, uniforms.directChangeFrames), count), true);
+		return CountMax(getChangingSamples(point, uniforms.changeFrames, offset) * paths, true,
+			min(getChangingSamples(point, directFrames, 0u), uniforms.directAccumulationMax), true);
 	}
-	var result = CountMax(uniforms.accumulationMax, uniforms.accumulationMax, false);
+	var result = CountMax(uniforms.accumulationMax, false, uniforms.directAccumulationMax, false);
 	if(uniforms.dragState == 0u){
 		return result;
 	}
@@ -488,27 +522,35 @@ fn getCountMax(point: CellPoint) -> CountMax {
 	if(influence <= 0.){
 		return result;
 	}
-	let count = getChangingCountMax(point, uniforms.changeFrames) / influence;
+	let count = getChangingSamples(point, uniforms.changeFrames, offset) * paths / influence;
 	if(count < uniforms.accumulationMax){
-		result = CountMax(count, min(getChangingCountMax(point, uniforms.directChangeFrames) / influence, count), true);
+		result.count = count;
+		result.levels = true;
+	}
+	let direct = getChangingSamples(point, directFrames, 0u) / influence;
+	if(direct < uniforms.directAccumulationMax){
+		result.direct = direct;
+		result.directLevels = true;
 	}
 	return result;
 }
 
+//the most of a texel levels above the one of countMax, see CountMax
+fn getLevelCountMax(countMax: f32, changing: bool, levels: u32, limit: f32) -> f32 {
+	return select(countMax, min(countMax * f32(1u << (2u * levels)), limit), changing);
+}
+
 /*
-the lighting of a texel or of a sample: rgb and the path count, see lightingBuffer. gradient: the gradient of that light
-(see texelExtraBuffer), not over its luminance, so it averages like the rgb does. 0 without DIRECTIONAL_LIGHTMAP.
-visibility: of the sun, see texelExtraBuffer. 0 for a feed texel
+the indirect lighting of a texel or of a sample: rgb and the path count, see lightingBuffer. gradient: the gradient of
+that light (see texelExtraBuffer), not over its luminance, so it averages like the rgb does. 0 without DIRECTIONAL_LIGHTMAP
  */
 struct Texel {
 	lighting : vec4<f32>,
 	gradient : vec3<f32>,
-	visibility : vec3<f32>,
 }
 
-//the sun visibility of the texel at index, a texel index of getTexelIndex. Only right when the texel has paths, see
-//texelExtraBuffer
-fn loadVisibility(index: u32) -> vec3<f32> {
+//the sun visibility of the texel at index, a texel index of getTexelIndex: rgb and the samples it holds, see texelExtraBuffer
+fn loadVisibility(index: u32) -> vec4<f32> {
 	return unpackVisibility(atomicLoad(&texelExtraBuffer[getTexelExtraIndex(index)]));
 }
 
@@ -531,47 +573,32 @@ one that leaves the loop with the lock waits there until the others leave it too
 A new texel starts from prior, the texel of the level above, as at most seedCount paths.
 When the lock is not got the sample is dropped and prior is returned.
 weight: the paths of the sample, countMax: the paths the texel holds at most, see addSample.
-withGradient: the gradient of the sample goes in texelExtraBuffer too, see Texel.
-directCountMax: with withVisibility the sun visibility of the sample goes in texelExtraBuffer too, as the average of
-at most this many paths of the count: its weight is that of a sample in a texel that holds the least of its count and
-this. See getCountMax
+withGradient: the gradient of the sample goes in texelExtraBuffer too, see Texel
  */
-fn addTexelSample(index: u32, sample: Texel, weight: f32, prior: Texel, countMax: f32, withGradient: bool, withVisibility: bool, directCountMax: f32) -> Texel {
+fn addTexelSample(index: u32, sample: Texel, weight: f32, prior: Texel, countMax: f32, withGradient: bool) -> Texel {
 	let rg = &lightingBuffer[index * 2u];
 	let ba = &lightingBuffer[index * 2u + 1u];
-	let extra = getTexelExtraIndex(index);
+	let gradientIndex = getTexelExtraIndex(index) + 1u;
 	var result = prior;
 	for(var i = 0u; i < TEXEL_LOCK_TRIES; i++){
 		let unlocked = atomicLoad(ba) & ~TEXEL_LOCK;
 		if(atomicCompareExchangeWeak(ba, unlocked, unlocked | TEXEL_LOCK).exchanged){
-			var texel = Texel(unpackLighting(vec2(atomicLoad(rg), unlocked)), vec3(0.), vec3(0.));
+			var texel = Texel(unpackLighting(vec2(atomicLoad(rg), unlocked)), vec3(0.));
 			if(withGradient){
-				texel.gradient = unpackGradient(atomicLoad(&texelExtraBuffer[extra + 1u])) * getLuminance(texel.lighting.rgb);
-			}
-			if(withVisibility){
-				texel.visibility = unpackVisibility(atomicLoad(&texelExtraBuffer[extra]));
+				texel.gradient = unpackGradient(atomicLoad(&texelExtraBuffer[gradientIndex])) * getLuminance(texel.lighting.rgb);
 			}
 			if(texel.lighting.a == 0. && prior.lighting.a > 0.){
-				texel = Texel(vec4(prior.lighting.rgb, min(prior.lighting.a, uniforms.seedCount)), prior.gradient, prior.visibility);
+				texel = Texel(vec4(prior.lighting.rgb, min(prior.lighting.a, uniforms.seedCount)), prior.gradient);
 			}
 			//the weight of the sample in the average, see addSample
 			let t = weight / (texel.lighting.a + weight);
-			if(withVisibility){
-				texel.visibility = mix(texel.visibility, sample.visibility, weight / (min(texel.lighting.a, directCountMax) + weight));
-				//3 random bytes, from the texel and the frame
-				let dither = (vec3(tileHash(index ^ tileHash(u32(uniforms.frame)))) >> vec3(0u, 8u, 16u)) & vec3(255u);
-				let packedVisibility = packVisibility(texel.visibility, (vec3<f32>(dither) + .5) / 256.);
-				atomicStore(&texelExtraBuffer[extra], packedVisibility);
-				//as it is stored, for the prior of the finer texels
-				texel.visibility = unpackVisibility(packedVisibility);
-			}
 			texel.lighting = addSample(texel.lighting, sample.lighting.rgb, weight, countMax);
 			let packed = packLighting(texel.lighting);
 			if(withGradient){
 				texel.gradient = mix(texel.gradient, sample.gradient, t);
 				//over the luminance as it is stored
 				let luminance = getLuminance(unpackLighting(packed).rgb);
-				atomicStore(&texelExtraBuffer[extra + 1u], packGradient(select(vec3(0.), texel.gradient / luminance, luminance > 0.)));
+				atomicStore(&texelExtraBuffer[gradientIndex], packGradient(select(vec3(0.), texel.gradient / luminance, luminance > 0.)));
 			}
 			atomicStore(rg, packed.x);
 			//the count is positive, so this releases the lock
@@ -581,6 +608,44 @@ fn addTexelSample(index: u32, sample: Texel, weight: f32, prior: Texel, countMax
 		}
 	}
 	return result;
+}
+
+//the times addVisibilitySample tries to swap in its sample before it is dropped
+const VISIBILITY_TRIES = 16u;
+
+/*
+adds a sample of sun visibility (rgb, see getSeededSunVisibility) to a texel and returns its visibility, rgb and the
+samples it holds. The visibility is 1 word, so no lock like addTexelSample: a compare exchange, which tries again with
+the word another thread wrote meanwhile.
+A new texel starts from prior, the visibility of the texel of the level above, as at most getVisibilitySeed samples.
+countMax: the samples it holds at most. Returns prior when the sample is dropped
+ */
+fn addVisibilitySample(index: u32, sample: vec3<f32>, prior: vec4<f32>, countMax: f32) -> vec4<f32> {
+	let word = &texelExtraBuffer[getTexelExtraIndex(index)];
+	var old = atomicLoad(word);
+	//from the texel and the frame. The same for the 3 channels: apart they rounded a grey visibility to a color, which
+	//showed as colored speckles in the penumbras
+	let dither = vec3(f32(tileHash(index ^ tileHash(u32(uniforms.frame))) >> 8u) / 16777216.);
+	for(var i = 0u; i < VISIBILITY_TRIES; i++){
+		var v = unpackVisibility(old);
+		if(v.a == 0. && prior.a > 0.){
+			v = vec4(prior.rgb, min(prior.a, getVisibilitySeed()));
+		}
+		v = vec4(mix(v.rgb, sample, 1. / (v.a + 1.)), min(v.a + 1., countMax));
+		let packed = packVisibility(v, dither);
+		let cmp = atomicCompareExchangeWeak(word, old, packed);
+		if(cmp.exchanged){
+			//as it is stored, for the prior of the finer texels
+			return unpackVisibility(packed);
+		}
+		old = cmp.old_value;
+	}
+	return prior;
+}
+
+//the samples of the visibility of the texel of the level above that a new texel starts with: seedCount is in paths
+fn getVisibilitySeed() -> f32 {
+	return select(0., max(round(uniforms.seedCount / f32(uniforms.sampleCount)), 1.), uniforms.seedCount > 0.);
 }
 
 //the feed texel of the hit point of the last getCachedLighting that found no lighting in the tiles of the cells.
@@ -633,7 +698,9 @@ fn getCachedLighting(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 		return vec4(0.);
 	}
 	let surface = getSurface(hitModelIndex, hitTriangle, p, n);
-	let level = u32(getLevel(p, n));
+	//the level of the indirect light of a cell that sees it, see getCellTexels. The visibility of the same texel: it is
+	//coarser than that of the cell, but this is bounce light
+	let level = u32(getLevel(p, n)) + getIndirectOffset();
 	//only read when the light changed or a model was dragged: the times of the tiles of the cells are written by
 	//claim_main, not in this pass
 	let checkTime = uniforms.lightChangeEnd != 0u || uniforms.dragStrokeEnd != 0u;
@@ -653,10 +720,12 @@ fn getCachedLighting(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 			}
 			let texelIndex = getTexelIndex(tileIndex, texel);
 			let lighting = loadLighting(texelIndex);
-			if(lighting.a > 0.){
+			let visibility = loadVisibility(texelIndex);
+			//both, else the next level
+			if(lighting.a > 0. && visibility.a > 0.){
 				//its indirect light and its sun, combined like the paths combine them (see combineLighting in
 				//pathTrace.wgsl). The cosine of the hit normal: the rays don't see the normal maps
-				let sun = getSunLighting(n, loadVisibility(texelIndex));
+				let sun = getSunLighting(n, visibility.rgb);
 				return vec4(combineLighting(lighting.rgb, sun), lighting.a);
 			}
 		}
@@ -836,7 +905,7 @@ fn getIndirectPathSum(p: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, seed: vec2<u32>
 				pathGradients[gradientSlot] += getLightGradient(n, getShadedDirection(n, ns, seed, i, sampleCount)) * getLuminance(col * light);
 			}
 			if(feedTexel != TILE_NONE){
-				addTexelSample(feedTexel, Texel(vec4(feedCol * light, 0.), vec3(0.), vec3(0.)), 1., Texel(vec4(0.), vec3(0.), vec3(0.)), uniforms.rayFeedPaths, false, false, 0.);
+				addTexelSample(feedTexel, Texel(vec4(feedCol * light, 0.), vec3(0.)), 1., Texel(vec4(0.), vec3(0.)), uniforms.rayFeedPaths, false);
 				feedTexel = TILE_NONE;
 			}
 			i += stride;
@@ -886,9 +955,32 @@ fn getCellPoint(cellID: vec2<u32>) -> CellPoint {
 	return point;
 }
 
-//the texels of the point of a cell at its level and the coarser ones, as texel indices of getTexelIndex. TILE_NONE where
-//the lightmap is full. insert: claim_main adds the tiles that don't exist yet and marks them used, trace_main only finds them
-fn getCellTexels(point: CellPoint, insert: bool) -> array<u32, ANCESTOR_LEVELS_MAX + 1u> {
+//the most levels the indirect light of a cell is coarser than its visibility, see getCellTexels
+const INDIRECT_LEVEL_OFFSET_MAX = 2u;
+//the texels of getCellTexels at most
+const CELL_LEVELS_MAX = ANCESTOR_LEVELS_MAX + INDIRECT_LEVEL_OFFSET_MAX + 1u;
+
+//indirectLevelOffset, within INDIRECT_LEVEL_OFFSET_MAX
+fn getIndirectOffset() -> u32 {
+	return min(uniforms.indirectLevelOffset, INDIRECT_LEVEL_OFFSET_MAX);
+}
+
+//the levels of getCellTexels: those of the visibility (the level of the cell and ancestorLevels above it) and of the
+//indirect light (getIndirectOffset more)
+fn getCellLevels() -> u32 {
+	return min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX) + getIndirectOffset() + 1u;
+}
+
+/*
+the texels of the point of a cell at its level and the coarser ones, as texel indices of getTexelIndex, TILE_NONE where
+the lightmap is full. The first levelCount of them, at most getCellLevels:
+-its visibility is in the ones from 0 to ancestorLevels
+-its indirect light in the ones from getIndirectOffset to that plus ancestorLevels: the indirect light changes slower
+ over a surface than the shadows of the sun, so its texels can be larger. Its paths are most of the cost of a texel,
+ a level coarser is a quarter of the texels, so of the paths
+insert: claim_main adds the tiles that don't exist yet and marks them used, the trace passes only find them
+ */
+fn getCellTexels(point: CellPoint, insert: bool, levelCount: u32) -> array<u32, CELL_LEVELS_MAX> {
 	//only tiles with a pixel in view get a slot, so a large face (a floor) takes no more of the lightmap than what is seen of it
 	let model = unpackModelTriangle(textureLoad(modelTexture, point.coord, 0).x);
 	let surface = getSurface(model.x, model.y, point.worldPosition, point.n);
@@ -896,11 +988,11 @@ fn getCellTexels(point: CellPoint, insert: bool) -> array<u32, ANCESTOR_LEVELS_M
 	cellPosition = point.worldPosition;
 	cellNormal = point.n;
 	cellModel = model.x;
-	var indices: array<u32, ANCESTOR_LEVELS_MAX + 1u>;
-	for(var i = 0u; i <= ANCESTOR_LEVELS_MAX; i++){
+	var indices: array<u32, CELL_LEVELS_MAX>;
+	for(var i = 0u; i < CELL_LEVELS_MAX; i++){
 		indices[i] = TILE_NONE;
 	}
-	for(var i = 0u; i <= min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX); i++){
+	for(var i = 0u; i < levelCount; i++){
 		let texel = getTexel(surface, level + i);
 		var tileIndex: u32;
 		if(insert){
@@ -931,10 +1023,10 @@ fn getTexelSeed(texelIndex: u32) -> vec2<u32> {
 }
 
 /*
-the sampleNumber of pathTrace.wgsl for a texel: the samples it holds, as addSample adds sampleCount to its count per
-sample. A texel only gets a sample in the frames a cell picks a pixel in it (about 40% of them at texelsPerPixel .4 and
-cells of 4 x 4 pixels), so with the frame as the number it jumped through its R2 sequence at random: random points, the
-blue noise was about as good as white noise.
+the sampleNumber of pathTrace.wgsl for the paths of a texel: the samples it holds, as addSample adds sampleCount to its
+count per sample. A texel only gets a sample in the frames a cell picks a pixel in it (about 40% of them at
+texelsPerPixel .4 and cells of 4 x 4 pixels), so with the frame as the number it jumped through its R2 sequence at
+random: random points, the blue noise was about as good as white noise.
 The frame when the count is held at its cap (countMax of getCountMax: the light changes, a model is dragged) or would
 reach it with this sample: the count then stops going up, and the paths would be the same every frame
  */
@@ -947,17 +1039,49 @@ fn getTexelSampleNumber(texelIndex: u32, countMax: f32) -> i32 {
 	return i32(count / weight);
 }
 
-//the slot in traceCells of the texel a cell bids on: after the slots of the cells that trace, the cells of the dispatch
-//of claim_main in rows. See VirtualLightmap.update
-fn getCellTexelSlot(cellID: vec2<u32>) -> u32 {
+//getTexelSampleNumber for the sun samples of the visibility of a texel, whose count is in samples
+fn getVisibilitySampleNumber(texelIndex: u32, countMax: f32) -> i32 {
+	let count = loadVisibility(texelIndex).a;
+	if(count + 1. > countMax){
+		return -1;
+	}
+	return i32(count);
+}
+
+//the lists of traceCells, see getCellSlot and getListSlot
+const CELLS_PATHS = 0u;
+const CELLS_VISIBILITY = 1u;
+const CELL_VISIBILITY_TEXEL = 2u;
+const CELL_INDIRECT_TEXEL = 3u;
+
+//the cells of the dispatch of claim_main along x and y, see VirtualLightmap.update
+fn getCellCount() -> vec2<u32> {
 	let groupSize = vec2(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y) * CELL_SIZE;
-	let cellCount = (vec2<u32>(uniforms.resolution) + groupSize - 1u) / groupSize * vec2(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y);
-	return cellCount.x * cellCount.y + cellID.y * cellCount.x + cellID.x;
+	return (vec2<u32>(uniforms.resolution) + groupSize - 1u) / groupSize * vec2(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y);
+}
+
+//the slot in traceCells of entry index of the list CELLS_PATHS or CELLS_VISIBILITY
+fn getListSlot(list: u32, index: u32) -> u32 {
+	let cellCount = getCellCount();
+	return list * cellCount.x * cellCount.y + index;
+}
+
+//the slot in traceCells of the texel of a cell in CELL_VISIBILITY_TEXEL or CELL_INDIRECT_TEXEL: the cells in rows
+fn getCellSlot(list: u32, cellID: vec2<u32>) -> u32 {
+	let cellCount = getCellCount();
+	return list * cellCount.x * cellCount.y + cellID.y * cellCount.x + cellID.x;
 }
 
 //the bits of a claim below the frame, and the mask of the frame: 20 bits, so it wraps after 4.8 hours at 60 fps
 const CLAIM_FRAME_SHIFT = 12u;
 const CLAIM_FRAME_MASK = 0xFFFFFu;
+//the 2 claims of a texel, see claimBuffer
+const CLAIM_VISIBILITY = 0u;
+const CLAIM_INDIRECT = 1u;
+
+fn getClaimIndex(texelIndex: u32, kind: u32) -> u32 {
+	return texelIndex * 2u + kind;
+}
 
 //the frame in the high bits, so a claim of an earlier frame never wins. The low bits are random per cell and frame, so
 //every cell of a texel is as likely to win: the order the GPU runs the cells in doesn't favour a corner of the texel
@@ -975,6 +1099,26 @@ fn capTexel(index: u32, countMax: f32) {
 	}
 }
 
+//the sample count of the visibility of a texel is at most countMax, rounded down. 0 is no visibility, a new texel
+fn capVisibility(index: u32, countMax: f32) {
+	let word = &texelExtraBuffer[getTexelExtraIndex(index)];
+	let v = atomicLoad(word);
+	let cap = u32(max(floor(countMax), 0.));
+	if((v >> 24u) > cap){
+		atomicStore(word, (v & 0xFFFFFFu) | (cap << 24u));
+	}
+}
+
+//the frame a texel was last sampled in, by its claim of a kind (see claimBuffer). 0: never
+fn getLastSampled(claimIndex: u32) -> u32 {
+	let frame = u32(uniforms.frame);
+	let claim = atomicLoad(&claimBuffer[claimIndex]);
+	if(claim == 0u){
+		return 0u;
+	}
+	return frame - ((frame - (claim >> CLAIM_FRAME_SHIFT)) & CLAIM_FRAME_MASK);
+}
+
 /*
 a model that was dragged changed the lighting of the texels in its influence, also of the ones that got no samples
 then: out of view, behind something, or in view but small on screen or at a grazing angle, so a cell rarely picks a
@@ -986,86 +1130,37 @@ that has influence on it is reset here, when a cell uses it again:
  that of its last frames and not of where the model ended
 -during a drag only the texels that had no sample for a while. The others follow it, see getCountMax
 It keeps DRAG_RETURN_PATHS paths where the influence is 1, and more by the third power where it is less: the texels
-around a small model keep most of what they have, a texel in a shadow that came or went starts over.
+around a small model keep most of what they have, a texel in a shadow that came or went starts over. The visibility
+the same, in samples of sampleCount paths, so nothing where the influence is 1.
 The cell then bids on its texel, which is no longer resolved, so the frames of these texels are after the reset frame
-and this happens once. Called for the texels of the point of getCellTexels, by claim_main
+and this happens once. Called for the texels of the point of getCellTexels, by claim_main. visibility, indirect: the
+texel is one of the cell for that, see getCellTexels
  */
-fn resetStaleTexel(index: u32) {
-	let frame = u32(uniforms.frame);
-	let claim = atomicLoad(&claimBuffer[index]);
-	//0: never sampled
-	var lastSampled = 0u;
-	if(claim != 0u){
-		lastSampled = frame - ((frame - (claim >> CLAIM_FRAME_SHIFT)) & CLAIM_FRAME_MASK);
+fn resetStaleTexel(index: u32, visibility: bool, indirect: bool) {
+	if(visibility){
+		let lastSampled = getLastSampled(getClaimIndex(index, CLAIM_VISIBILITY));
+		if(lastSampled < uniforms.dragStrokeEnd){
+			let influence = getStrokeInfluence(cellPosition, cellNormal, cellModel, lastSampled);
+			if(influence > 0.){
+				capVisibility(index, DRAG_RETURN_PATHS / (influence * influence * influence) / f32(uniforms.sampleCount));
+			}
+		}
 	}
-	if(lastSampled >= uniforms.dragStrokeEnd){
-		return;
-	}
-	let influence = getStrokeInfluence(cellPosition, cellNormal, cellModel, lastSampled);
-	if(influence > 0.){
-		capTexel(index, DRAG_RETURN_PATHS / (influence * influence * influence));
+	if(indirect){
+		let lastSampled = getLastSampled(getClaimIndex(index, CLAIM_INDIRECT));
+		if(lastSampled < uniforms.dragStrokeEnd){
+			let influence = getStrokeInfluence(cellPosition, cellNormal, cellModel, lastSampled);
+			if(influence > 0.){
+				capTexel(index, DRAG_RETURN_PATHS / (influence * influence * influence));
+			}
+		}
 	}
 }
 
-/*
-the update is 3 passes, so a texel gets its paths from 1 cell per frame instead of from every cell that sees it. Where a
-texel covers many pixels (low texelsPerPixel, or close to a surface at texelSizeMin) the cells used to all trace, and
-most of their samples were lost in the race on the texel anyway.
-1 claim_main: every cell inserts its tiles and bids on its texel, which it keeps for select_main. A texel that holds
-  accumulationMax paths is resolved and gets no bid, unless the light changes there (the day cycle, or a dragged model
-  near it: see getCountMax)
-2 select_main: the cell with the highest bid of a texel goes in traceCells
-3 trace_main: only those cells trace, packed together, so no thread of a workgroup waits on the paths of another
- */
-@compute @workgroup_size(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y, 1)
-fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
-	let cellID = GlobalInvocationID.xy;
-	let texelSlot = getCellTexelSlot(cellID);
-	//until the cell bids
-	traceCells[texelSlot] = TILE_NONE;
-	let point = getCellPoint(cellID);
-	if(!point.valid){
-		return;
-	}
-	let indices = getCellTexels(point, true);
-	let levels = min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX);
-	//before the count of the texel is read below: a texel that is reset is not resolved
-	if(uniforms.dragStrokeEnd != 0u){
-		for(var i = 0u; i <= levels; i++){
-			if(indices[i] != TILE_NONE){
-				resetStaleTexel(indices[i]);
-			}
-		}
-	}
-	let texelIndex = indices[0];
-	//the lightmap is full here
-	if(texelIndex == TILE_NONE){
-		return;
-	}
-	//resolved, and not held below accumulationMax by the sun or a dragged model. The tiles were still marked as used above
-	if(uniforms.lightChanging == 0u && loadLighting(texelIndex).a >= uniforms.accumulationMax
-		&& getCountMax(point).count >= uniforms.accumulationMax){
-		return;
-	}
-	traceCells[texelSlot] = texelIndex;
-
-	//the texel gets a sample this frame, from this cell or from the one that wins the bid, and the coarser texels above
-	//it get that sample too: the frame of their claim is the frame they were last sampled in, see resetStaleTexel. Not
-	//over a claim of this frame, which can be the bid of a cell that has the texel as its own
-	let stamp = (u32(uniforms.frame) & CLAIM_FRAME_MASK) << CLAIM_FRAME_SHIFT;
-	for(var i = 1u; i <= levels; i++){
-		if(indices[i] != TILE_NONE){
-			let ancestorClaim = &claimBuffer[indices[i]];
-			let ancestorOld = atomicLoad(ancestorClaim);
-			if((ancestorOld >> CLAIM_FRAME_SHIFT) != (stamp >> CLAIM_FRAME_SHIFT)){
-				atomicCompareExchangeWeak(ancestorClaim, ancestorOld, stamp);
-			}
-		}
-	}
-
+//the claim at claimIndex gets the bid key of this frame when it is higher, see claim_main
+fn bid(claimIndex: u32, key: u32) {
 	//atomicMax within the frame: a bid of an earlier frame is replaced whatever its value. A spurious failure retries
-	let key = getClaimKey(cellID);
-	let claim = &claimBuffer[texelIndex];
+	let claim = &claimBuffer[claimIndex];
 	var old = atomicLoad(claim);
 	for(var i = 0u; i < 16u; i++){
 		if((old >> CLAIM_FRAME_SHIFT) == (key >> CLAIM_FRAME_SHIFT) && old >= key){
@@ -1079,6 +1174,79 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 	}
 }
 
+//the claims of a kind of the texels first to last of indices get the frame they are sampled in, see claim_main
+fn stampClaims(indices: array<u32, CELL_LEVELS_MAX>, first: u32, last: u32, kind: u32) {
+	let stamp = (u32(uniforms.frame) & CLAIM_FRAME_MASK) << CLAIM_FRAME_SHIFT;
+	for(var i = first; i <= last; i++){
+		if(indices[i] != TILE_NONE){
+			let claim = &claimBuffer[getClaimIndex(indices[i], kind)];
+			let old = atomicLoad(claim);
+			if((old >> CLAIM_FRAME_SHIFT) != (stamp >> CLAIM_FRAME_SHIFT)){
+				atomicCompareExchangeWeak(claim, old, stamp);
+			}
+		}
+	}
+}
+
+/*
+the update is 4 passes, so a texel gets its samples from 1 cell per frame instead of from every cell that sees it. Where
+a texel covers many pixels (low texelsPerPixel, or close to a surface at texelSizeMin) the cells used to all trace, and
+most of their samples were lost in the race on the texel anyway.
+1 claim_main: every cell inserts its tiles and bids twice, which it keeps for select_main: on the texel of its
+  visibility (its level) and on that of its indirect light (indirectLevelOffset coarser), see getCellTexels. A texel
+  that holds accumulationMax paths (directAccumulationMax samples of visibility) is resolved and gets no bid, unless
+  the light changes there (the day cycle, or a dragged model near it: see getCountMax)
+2 select_main: the cell with the highest bid of an indirect texel traces paths, in the first list of traceCells, the one
+  of a visibility texel its visibility. The cells that only trace visibility go in the second list
+3 trace_main: the paths of the cells of the first list, and their visibility when they won that too
+4 visibility_main: the visibility of the cells of the second list, the sun rays only. So the cells of a workgroup trace
+  the same, no thread waits on the paths of another
+ */
+@compute @workgroup_size(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y, 1)
+fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
+	let cellID = GlobalInvocationID.xy;
+	let visibilitySlot = getCellSlot(CELL_VISIBILITY_TEXEL, cellID);
+	let indirectSlot = getCellSlot(CELL_INDIRECT_TEXEL, cellID);
+	//until the cell bids
+	traceCells[visibilitySlot] = TILE_NONE;
+	traceCells[indirectSlot] = TILE_NONE;
+	let point = getCellPoint(cellID);
+	if(!point.valid){
+		return;
+	}
+	let levelCount = getCellLevels();
+	let indices = getCellTexels(point, true, levelCount);
+	let levels = min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX);
+	let offset = getIndirectOffset();
+	//before the counts of the texels are read below: a texel that is reset is not resolved
+	if(uniforms.dragStrokeEnd != 0u){
+		for(var i = 0u; i < levelCount; i++){
+			if(indices[i] != TILE_NONE){
+				resetStaleTexel(indices[i], i <= levels, i >= offset);
+			}
+		}
+	}
+	let countMax = getCountMax(point);
+	let key = getClaimKey(cellID);
+
+	//not when it is resolved and not held below its maximum by the sun or a dragged model. The tiles were still marked as
+	//used above. The texel gets a sample this frame, from this cell or from the one that wins the bid, and the coarser
+	//texels above it get that sample too: the frame of their claim is the frame they were last sampled in, see
+	//resetStaleTexel. Not over a claim of this frame, which can be the bid of a cell that has the texel as its own
+	let visibilityTexel = indices[0];
+	if(visibilityTexel != TILE_NONE && (countMax.directLevels || loadVisibility(visibilityTexel).a < uniforms.directAccumulationMax)){
+		traceCells[visibilitySlot] = visibilityTexel;
+		stampClaims(indices, 1u, levels, CLAIM_VISIBILITY);
+		bid(getClaimIndex(visibilityTexel, CLAIM_VISIBILITY), key);
+	}
+	let indirectTexel = indices[offset];
+	if(indirectTexel != TILE_NONE && (countMax.levels || loadLighting(indirectTexel).a < uniforms.accumulationMax)){
+		traceCells[indirectSlot] = indirectTexel;
+		stampClaims(indices, offset + 1u, offset + levels, CLAIM_INDIRECT);
+		bid(getClaimIndex(indirectTexel, CLAIM_INDIRECT), key);
+	}
+}
+
 /*
 The counters of select_main are summed per workgroup first, then added to traceArgs with 1 atomic per counter and
 workgroup, and traceArgs[5 - parity] is read once per workgroup. Per cell, all the cells of the screen did their atomics
@@ -1089,8 +1257,10 @@ so it was not fixed either
  */
 var<workgroup> selectWins: atomic<u32>;
 var<workgroup> selectSurvivors: atomic<u32>;
+var<workgroup> selectVisibility: atomic<u32>;
 var<workgroup> selectPrevious: u32;
 var<workgroup> selectBase: u32;
+var<workgroup> selectVisibilityBase: u32;
 
 @compute @workgroup_size(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y, 1)
 fn select_main(
@@ -1102,13 +1272,17 @@ fn select_main(
 	if(localIndex == 0u){
 		atomicStore(&selectWins, 0u);
 		atomicStore(&selectSurvivors, 0u);
+		atomicStore(&selectVisibility, 0u);
 		selectPrevious = atomicLoad(&traceArgs[5u - parity]);
 	}
 	workgroupBarrier();
-	//the texel claim_main found: the cells that lose or didn't bid stop here, without a look at the gBuffer or the lightmap
-	let texelIndex = traceCells[getCellTexelSlot(cellID)];
+	//the texels claim_main found: the cells that lose or didn't bid stop here, without a look at the gBuffer or the lightmap
+	let visibilitySlot = getCellSlot(CELL_VISIBILITY_TEXEL, cellID);
+	let visibilityTexel = traceCells[visibilitySlot];
+	let indirectTexel = traceCells[getCellSlot(CELL_INDIRECT_TEXEL, cellID)];
 	let key = getClaimKey(cellID);
-	var won = texelIndex != TILE_NONE && atomicLoad(&claimBuffer[texelIndex]) == key;
+	let visibilityWon = visibilityTexel != TILE_NONE && atomicLoad(&claimBuffer[getClaimIndex(visibilityTexel, CLAIM_VISIBILITY)]) == key;
+	var won = indirectTexel != TILE_NONE && atomicLoad(&claimBuffer[getClaimIndex(indirectTexel, CLAIM_INDIRECT)]) == key;
 	//the place of the cell among the ones of its workgroup that trace
 	var local = 0u;
 	if(won){
@@ -1130,6 +1304,16 @@ fn select_main(
 			local = atomicAdd(&selectSurvivors, 1u);
 		}
 	}
+	//the visibility of a cell that traces no paths in visibility_main. The trace passes read the visibility texel of the
+	//cell, which is none when it lost that bid
+	let visibilityOnly = visibilityWon && !won;
+	var visibilityLocal = 0u;
+	if(visibilityOnly){
+		visibilityLocal = atomicAdd(&selectVisibility, 1u);
+	}
+	if(!visibilityWon){
+		traceCells[visibilitySlot] = TILE_NONE;
+	}
 	workgroupBarrier();
 	if(localIndex == 0u){
 		let wins = atomicLoad(&selectWins);
@@ -1140,8 +1324,26 @@ fn select_main(
 		if(survivors > 0u){
 			selectBase = atomicAdd(&traceArgs[3], survivors);
 		}
+		let visibilityCells = atomicLoad(&selectVisibility);
+		if(visibilityCells > 0u){
+			selectVisibilityBase = atomicAdd(&traceArgs[7], visibilityCells);
+		}
 	}
 	workgroupBarrier();
+	let cellsPerGroup = TRACE_GROUP_SIZE / uniforms.traceLanes;
+	let packed = cellID.x | (cellID.y << 16u);
+	if(visibilityOnly){
+		let index = selectVisibilityBase + visibilityLocal;
+		traceCells[getListSlot(CELLS_VISIBILITY, index)] = packed;
+		//the workgroups of visibility_main, see VirtualLightmap.update
+		if(index % cellsPerGroup == 0u){
+			atomicAdd(&traceArgs[8], 1u);
+		}
+		if(index == 0u){
+			atomicStore(&traceArgs[9], 1u);
+			atomicStore(&traceArgs[10], 1u);
+		}
+	}
 	if(!won){
 		return;
 	}
@@ -1149,9 +1351,9 @@ fn select_main(
 	if(index >= uniforms.traceCellsMax){
 		return;
 	}
-	traceCells[index] = cellID.x | (cellID.y << 16u);
+	traceCells[getListSlot(CELLS_PATHS, index)] = packed;
 	//the workgroups of trace_main, see VirtualLightmap.update
-	if(index % (TRACE_GROUP_SIZE / uniforms.traceLanes) == 0u){
+	if(index % cellsPerGroup == 0u){
 		atomicAdd(&traceArgs[0], 1u);
 	}
 	if(index == 0u){
@@ -1160,9 +1362,45 @@ fn select_main(
 	}
 }
 
+/*
+adds a sample of indirect light to the indirect texels of a cell (see getCellTexels): 1 cell per texel, but a coarser
+texel gets the samples of the finer texels below it, which all count: see addTexelSample.
+From coarse to fine: the coarser texels cover more pixels, so they converge faster. A new texel starts from the lighting
+of the coarser one, as seedCount paths, instead of from its first noisy sample. The resolve uses them as the prior of
+the finer ones. The coarser levels are also what is shown when the surface gets further away, so nothing has to be
+copied to half the resolution
+ */
+fn addIndirectSamples(indices: array<u32, CELL_LEVELS_MAX>, sample: Texel, countMax: CountMax) {
+	let levels = min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX);
+	let offset = getIndirectOffset();
+	var prior = Texel(vec4(0.), vec3(0.));
+	for(var i = i32(levels); i >= 0; i--){
+		let index = indices[offset + u32(i)];
+		if(index == TILE_NONE){
+			continue;
+		}
+		let levelCountMax = getLevelCountMax(countMax.count, countMax.levels, u32(i), CHANGING_COUNT_MAX);
+		prior = addTexelSample(index, sample, f32(uniforms.sampleCount), prior, levelCountMax, DIRECTIONAL_LIGHTMAP);
+	}
+}
+
+//addIndirectSamples for a sample of the visibility of the sun, to the visibility texels of a cell
+fn addVisibilitySamples(indices: array<u32, CELL_LEVELS_MAX>, visibility: vec3<f32>, countMax: CountMax) {
+	let levels = min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX);
+	var prior = vec4(0.);
+	for(var i = i32(levels); i >= 0; i--){
+		let index = indices[i];
+		if(index == TILE_NONE){
+			continue;
+		}
+		let levelCountMax = getLevelCountMax(countMax.direct, countMax.directLevels, u32(i), VISIBILITY_COUNT_MAX);
+		prior = addVisibilitySample(index, visibility, prior, levelCountMax);
+	}
+}
+
 //the paths of a cell summed per thread, see trace_main
 var<workgroup> pathSums: array<vec3<f32>, TRACE_GROUP_SIZE>;
-//the sun sample of a thread, see trace_main
+//the sun sample of a thread, see trace_main and visibility_main
 var<workgroup> sunSamples: array<vec3<f32>, TRACE_GROUP_SIZE>;
 //the gradients of the paths of a thread, with DIRECTIONAL_LIGHTMAP: see getIndirectPathSum
 var<workgroup> pathGradients: array<vec3<f32>, TRACE_GROUP_SIZE>;
@@ -1171,14 +1409,25 @@ var<workgroup> pathGradients: array<vec3<f32>, TRACE_GROUP_SIZE>;
 //visibility lightmap that was a third of its trace pass)
 var<workgroup> groupTraceCells: u32;
 
+//the cell of entry cell of a list of traceCells, and its point. valid is false past the cells of the list
+fn getListCellPoint(list: u32, cell: u32, cellCount: u32) -> CellPoint {
+	var point: CellPoint;
+	point.valid = false;
+	if(cell < cellCount){
+		let packed = traceCells[getListSlot(list, cell)];
+		point = getCellPoint(vec2(packed & 0xFFFFu, packed >> 16u));
+	}
+	return point;
+}
+
 //traceLanes threads per cell, which each trace every traceLanes-th of its sampleCount paths: the paths are sequential
 //in a thread, so 1 thread per cell makes a frame with few cells to trace (most texels resolved) wait on the latency of
 //all the paths of a cell. The same paths as getLighting, the sum is the same. See getIndirectPathSum for how a lane
 //traces its paths.
-//Every lane also traces a sun sample, traceLanes per cell instead of the 1 of getLighting: the threads of a wave wait
-//on a shadow ray of 1 of them, so the rays of the others take no extra time and the penumbra gets less noise. The sun
-//samples are of its visibility only, for texelExtraBuffer: the texels hold the light of the paths, the resolve adds
-//the sun with the cosine of each pixel.
+//When the cell won the bid of its visibility texel every lane also traces a sun sample, traceLanes per cell instead of
+//the 1 of getLighting: the threads of a wave wait on a shadow ray of 1 of them, so the rays of the others take no
+//extra time and the penumbra gets less noise. The sun samples are of its visibility only, for texelExtraBuffer: the
+//texels hold the light of the paths, the resolve adds the sun with the cosine of each pixel.
 //The paths start around the shading normal, so the texels have the light of the normal maps as far as they resolve
 //them. With DIRECTIONAL_LIGHTMAP around the smooth normal instead, and the texels get the gradient of the light too:
 //the resolve lights each pixel with its shading normal (see getRelighting in resolveVirtualLightmap.wgsl), so the
@@ -1196,34 +1445,32 @@ fn trace_main(
 		groupTraceCells = min(atomicLoad(&traceArgs[3]), uniforms.traceCellsMax);
 	}
 	workgroupBarrier();
-	var hasCell = cell < groupTraceCells;
-	var cellID = vec2(0u);
-	var point: CellPoint;
-	if(hasCell){
-		let packed = traceCells[cell];
-		cellID = vec2(packed & 0xFFFFu, packed >> 16u);
-		//the surface point only: the texels are looked up below, by the lane that writes them
-		point = getCellPoint(cellID);
-		hasCell = point.valid;
-	}
+	//the surface point only: the texels are looked up below, by the lane that writes them
+	let point = getListCellPoint(CELLS_PATHS, cell, groupTraceCells);
+	let hasCell = point.valid;
 	var sum = vec3(0.);
 	var sun = vec3(0.);
 	if(DIRECTIONAL_LIGHTMAP){
 		pathGradients[localIndex] = vec3(0.);
 	}
-	//while the light changes the same frames of light at every level instead of the same paths, see getChangingCountMax
+	//while the light changes the same frames of light at every level instead of the same paths, see getChangingSamples,
 	//or where a dragged model changes it. Before the paths, for getTexelSampleNumber
 	var cellCountMax: CountMax;
+	var visibilityTexel = TILE_NONE;
 	if(hasCell){
 		cellCountMax = getCountMax(point);
-		let texelIndex = traceCells[getCellTexelSlot(cellID)];
-		let seed = getTexelSeed(texelIndex);
-		sampleNumber = getTexelSampleNumber(texelIndex, cellCountMax.count);
+		let cellID = point.coord / CELL_SIZE;
+		let indirectTexel = traceCells[getCellSlot(CELL_INDIRECT_TEXEL, cellID)];
+		visibilityTexel = traceCells[getCellSlot(CELL_VISIBILITY_TEXEL, cellID)];
+		sampleNumber = getTexelSampleNumber(indirectTexel, cellCountMax.count);
 		let group = GlobalInvocationID.x / TRACE_GROUP_SIZE;
 		feedRefreshing = f32(tileHash(group ^ tileHash(u32(uniforms.frame))) >> 8u) / 16777216. < uniforms.feedRefresh;
 		let ns = select(point.shadingNormal, point.n, DIRECTIONAL_LIGHTMAP);
-		sum = getIndirectPathSum(point.worldPosition, point.n, ns, seed, lane, lanes, uniforms.sampleCount, localIndex);
-		sun = getSeededSunVisibility(point.worldPosition, point.n, seed, lane, lanes);
+		sum = getIndirectPathSum(point.worldPosition, point.n, ns, getTexelSeed(indirectTexel), lane, lanes, uniforms.sampleCount, localIndex);
+		if(visibilityTexel != TILE_NONE){
+			sampleNumber = getVisibilitySampleNumber(visibilityTexel, cellCountMax.direct);
+			sun = getSeededSunVisibility(point.worldPosition, point.n, getTexelSeed(visibilityTexel), lane, lanes);
+		}
 	}
 	pathSums[localIndex] = sum;
 	sunSamples[localIndex] = sun;
@@ -1242,33 +1489,56 @@ fn trace_main(
 		}
 	}
 	let sampleCount = f32(uniforms.sampleCount);
-	var sample = Texel(vec4(indirect / sampleCount, 0.), vec3(0.), visibility / f32(lanes));
+	var sample = Texel(vec4(indirect / sampleCount, 0.), vec3(0.));
 	if(DIRECTIONAL_LIGHTMAP){
 		sample.gradient = indirectGradient / sampleCount;
 	}
-	let indices = getCellTexels(point, false);
-
-	//1 cell per texel of the finest level, but a coarser texel gets the samples of the finer texels below it, which all
-	//count: see addTexelSample.
-	//From coarse to fine: the coarser texels cover more pixels, so they converge faster. A new texel starts from the lighting of the
-	//coarser one, as seedCount paths, instead of from its first noisy sample. The resolve uses them as the prior of the finer ones.
-	//The coarser levels are also what is shown when the surface gets further away, so nothing has to be copied to half the resolution
-	let ancestorLevels = min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX);
-	let changing = cellCountMax.levels;
-	let countMax = cellCountMax.count;
-	let directMax = cellCountMax.direct;
-	var prior = Texel(vec4(0.), vec3(0.), vec3(0.));
-	for(var i = i32(ancestorLevels); i >= 0; i--){
-		let index = indices[i];
-		if(index == TILE_NONE){
-			continue;
-		}
-		//a coarser texel gets 4 times the samples per level
-		let levelScale = f32(1u << (2u * u32(i)));
-		let levelCountMax = select(countMax, min(countMax * levelScale, CHANGING_COUNT_MAX), changing);
-		let levelDirectMax = select(directMax, min(directMax * levelScale, CHANGING_COUNT_MAX), changing);
-		prior = addTexelSample(index, sample, sampleCount, prior, levelCountMax, DIRECTIONAL_LIGHTMAP, true, levelDirectMax);
+	let indices = getCellTexels(point, false, getCellLevels());
+	addIndirectSamples(indices, sample, cellCountMax);
+	if(visibilityTexel != TILE_NONE){
+		addVisibilitySamples(indices, visibility / f32(lanes), cellCountMax);
 	}
+}
+
+//the cells of visibility_main, see groupTraceCells
+var<workgroup> groupVisibilityCells: u32;
+
+//the visibility of the sun of the cells that won the bid of their visibility texel but trace no paths, see claim_main.
+//Like the sun samples of trace_main, traceLanes threads per cell
+@compute @workgroup_size(TRACE_GROUP_SIZE, 1, 1)
+fn visibility_main(
+	@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>,
+	@builtin(local_invocation_index) localIndex : u32
+) {
+	let lanes = uniforms.traceLanes;
+	let cell = GlobalInvocationID.x / lanes;
+	let lane = GlobalInvocationID.x % lanes;
+	if(localIndex == 0u){
+		groupVisibilityCells = atomicLoad(&traceArgs[7]);
+	}
+	workgroupBarrier();
+	let point = getListCellPoint(CELLS_VISIBILITY, cell, groupVisibilityCells);
+	let hasCell = point.valid;
+	var sun = vec3(0.);
+	var cellCountMax: CountMax;
+	if(hasCell){
+		cellCountMax = getCountMax(point);
+		let visibilityTexel = traceCells[getCellSlot(CELL_VISIBILITY_TEXEL, point.coord / CELL_SIZE)];
+		sampleNumber = getVisibilitySampleNumber(visibilityTexel, cellCountMax.direct);
+		sun = getSeededSunVisibility(point.worldPosition, point.n, getTexelSeed(visibilityTexel), lane, lanes);
+	}
+	sunSamples[localIndex] = sun;
+	workgroupBarrier();
+	if(!hasCell || lane != 0u){
+		return;
+	}
+	var visibility = vec3(0.);
+	for(var i = 0u; i < lanes; i++){
+		visibility += sunSamples[localIndex + i];
+	}
+	//the texels of the visibility only
+	let indices = getCellTexels(point, false, min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX) + 1u);
+	addVisibilitySamples(indices, visibility / f32(lanes), cellCountMax);
 }
 
 /*
@@ -1279,7 +1549,8 @@ Once resolved again a texel keeps refreshCount / accumulationMax of the lagging 
 the shadows were. So this runs a second time when the texels in view are resolved again (see VirtualLightmap.update),
 which leaves the square of that part. A texel that then still holds refreshCount paths or less took no samples in
 between, it is out of view: it goes back to refreshCountIdle, which is lower, as its noise is not seen. The first time
-refreshCountIdle is refreshCount, which leaves those texels as they are
+refreshCountIdle is refreshCount, which leaves those texels as they are.
+The visibility goes back to refreshVisibilityCount samples
  */
 @compute @workgroup_size(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y, 1)
 fn refresh_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
@@ -1295,4 +1566,5 @@ fn refresh_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 		//the count is in the second word
 		atomicStore(&lightingBuffer[index * 2u + 1u], packLighting(lighting).y);
 	}
+	capVisibility(index, max(uniforms.refreshVisibilityCount, 1.));
 }

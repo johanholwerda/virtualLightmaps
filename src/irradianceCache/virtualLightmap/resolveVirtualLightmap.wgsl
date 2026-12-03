@@ -20,7 +20,7 @@ struct Uniforms {
 	showHoles : f32,
 	showLevels : f32,
 	showTiles : f32,
-	//the texels that hold less than accumulationMax paths in yellow
+	//the texels that are not resolved yet in yellow, of the visibility or of the indirect light
 	showConverging : f32,
 	accumulationMax : f32,
 	//the lightmap itself instead of the scene, see getLightmapColor
@@ -46,6 +46,11 @@ struct Uniforms {
 	directionalColor : vec3<f32>,
 	directionalBrightness : f32,
 	directionalProbability : f32,
+	//the levels the indirect light is coarser than the sun visibility, see getIndirectLevel
+	indirectLevelOffset : f32,
+	//accumulationMax and ancestorWeight of the visibility, in samples: see getAccumulationMax
+	directAccumulationMax : f32,
+	visibilityAncestorWeight : f32,
 }
 
 struct VertexInput {
@@ -73,7 +78,7 @@ struct VertexOutput {
 @group(0) @binding(8) var shadingNormalTexture: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read> bvhBuffer : array<BVHNode>;
 //the args of the trace pass, see traceArgs in updateVirtualLightmap.wgsl. Only for showTraceSamplesMax
-@group(0) @binding(13) var<storage, read> traceArgs : array<u32, 8>;
+@group(0) @binding(13) var<storage, read> traceArgs : array<u32, 12>;
 
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
@@ -102,35 +107,42 @@ fn findTile(surface: u32, level: u32, tile: vec2<u32>) -> u32 {
 }
 
 /*
-the lighting of the 4 texels of a level nearest to the surface point, bilinearly. The texels are clamped to the face, so the
-lighting of another face never blends in. The 4 texels are mostly in 1 tile, which is then looked up once: only at the
-border of a tile the other tiles are looked up too, each once.
-The weight of a texel is also its path count, so a new texel with a few noisy paths fades in. Up to GATHER_COUNT_MAX of
-accumulationMax: above that the texels count the same, else the lighting would stay close to that of the texel with the
-most paths until they all are resolved, as blocks instead of a gradient.
-Returns the lighting times the path count, and the path count: the paths of the texels, interpolated
+the texels hold 2 kinds of light, each with its own count (see texelExtraBuffer in updateVirtualLightmap.wgsl), which the
+functions below read and blend alike: visibility false the indirect light, a count of paths, true the visibility of the
+sun, a count of samples. The pixel reads them at 2 levels, see fs_main
  */
-const GATHER_COUNT_MAX = .25;
 
 /*
-lighting: the indirect light, rgb and a path count w, the rgb either times w (gather, combine) or not (getLighting).
-gradient: with DIRECTIONAL_LIGHTMAP the gradient of that light (see texelExtraBuffer in updateVirtualLightmap.wgsl), not
-over its luminance, and times w like the rgb: so the texels and the levels blend it like the rgb, and dividing it by
-the luminance of the rgb at the end is the gradient of the blend. 0 without DIRECTIONAL_LIGHTMAP.
-visibility: of the sun (see texelExtraBuffer), times w like the rgb
+lighting: rgb and the count w, the rgb either times w (gather, combine) or not (getLighting).
+gradient: of the indirect light with DIRECTIONAL_LIGHTMAP (see texelExtraBuffer in updateVirtualLightmap.wgsl), not over
+its luminance, and times w like the rgb: so the texels and the levels blend it like the rgb, and dividing it by the
+luminance of the rgb at the end is the gradient of the blend. 0 without DIRECTIONAL_LIGHTMAP and for the visibility
  */
 struct Lighting {
 	lighting : vec4<f32>,
 	gradient : vec3<f32>,
-	visibility : vec3<f32>,
 }
 
-//the lighting of a texel, at its place in its tile. No lighting and no paths when the tile doesn't exist
-fn loadTexel(tileIndex: u32, tileTexel: vec2<u32>) -> vec4<f32> {
+//accumulationMax of the kind
+fn getAccumulationMax(visibility: bool) -> f32 {
+	return select(uniforms.accumulationMax, uniforms.directAccumulationMax, visibility);
+}
+
+//ancestorWeight of the kind
+fn getAncestorWeight(visibility: bool) -> f32 {
+	return select(uniforms.ancestorWeight, uniforms.visibilityAncestorWeight, visibility);
+}
+
+//the light of a kind of a texel, at its place in its tile: rgb and its count. Nothing when the tile doesn't exist
+fn loadTexel(tileIndex: u32, tileTexel: vec2<u32>, visibility: bool) -> vec4<f32> {
 	if(tileIndex == TILE_NONE){
 		return vec4(0.);
 	}
-	return unpackLighting(lightingBuffer[(tileIndex * TILE_SIZE + tileTexel.y) * TILE_SIZE + tileTexel.x]);
+	let index = (tileIndex * TILE_SIZE + tileTexel.y) * TILE_SIZE + tileTexel.x;
+	if(visibility){
+		return unpackVisibility(texelExtraBuffer[getTexelExtraIndex(index)]);
+	}
+	return unpackLighting(lightingBuffer[index]);
 }
 
 //the gradient of the light of a texel, times the luminance of lighting: its lighting of loadTexel
@@ -141,15 +153,18 @@ fn loadGradient(tileIndex: u32, tileTexel: vec2<u32>, lighting: vec4<f32>) -> ve
 	return unpackGradient(texelExtraBuffer[getTexelExtraIndex((tileIndex * TILE_SIZE + tileTexel.y) * TILE_SIZE + tileTexel.x) + 1u]) * getLuminance(lighting.rgb);
 }
 
-//the sun visibility of a texel, of its lighting of loadTexel
-fn loadVisibility(tileIndex: u32, tileTexel: vec2<u32>, lighting: vec4<f32>) -> vec3<f32> {
-	if(tileIndex == TILE_NONE || lighting.a == 0.){
-		return vec3(0.);
-	}
-	return unpackVisibility(texelExtraBuffer[getTexelExtraIndex((tileIndex * TILE_SIZE + tileTexel.y) * TILE_SIZE + tileTexel.x)]);
-}
+/*
+the light of a kind of the 4 texels of a level nearest to the surface point, bilinearly. The texels are clamped to the
+face, so the lighting of another face never blends in. The 4 texels are mostly in 1 tile, which is then looked up once:
+only at the border of a tile the other tiles are looked up too, each once.
+The weight of a texel is also its count, so a new texel with a few noisy samples fades in. Up to GATHER_COUNT_MAX of
+the accumulationMax of the kind: above that the texels count the same, else the lighting would stay close to that of
+the texel with the most samples until they all are resolved, as blocks instead of a gradient.
+Returns the lighting times the count, and the count: the counts of the texels, interpolated
+ */
+const GATHER_COUNT_MAX = .25;
 
-fn gather(surface: Surface, level: u32) -> Lighting {
+fn gather(surface: Surface, level: u32, visibility: bool) -> Lighting {
 	let q = surface.position / getTexelSize(level) - .5;
 	let base = vec2<i32>(floor(q));
 	let f = fract(q);
@@ -179,78 +194,76 @@ fn gather(surface: Surface, level: u32) -> Lighting {
 	//written out per texel, a loop over the 4 is a little slower
 	let p0 = texel0 % TILE_SIZE;
 	let p1 = texel1 % TILE_SIZE;
-	let l00 = loadTexel(i00, p0);
-	let l10 = loadTexel(i10, vec2(p1.x, p0.y));
-	let l01 = loadTexel(i01, vec2(p0.x, p1.y));
-	let l11 = loadTexel(i11, p1);
+	let l00 = loadTexel(i00, p0, visibility);
+	let l10 = loadTexel(i10, vec2(p1.x, p0.y), visibility);
+	let l01 = loadTexel(i01, vec2(p0.x, p1.y), visibility);
+	let l11 = loadTexel(i11, p1, visibility);
 
 	let bilinear = vec4((1. - f.x) * (1. - f.y), f.x * (1. - f.y), (1. - f.x) * f.y, f.x * f.y);
 	let counts = vec4(l00.a, l10.a, l01.a, l11.a);
-	let weights = bilinear * min(counts, vec4(uniforms.accumulationMax * GATHER_COUNT_MAX));
+	let weights = bilinear * min(counts, vec4(getAccumulationMax(visibility) * GATHER_COUNT_MAX));
 	let weight = weights.x + weights.y + weights.z + weights.w;
 	if(weight == 0.){
-		return Lighting(vec4(0.), vec3(0.), vec3(0.));
+		return Lighting(vec4(0.), vec3(0.));
 	}
 	let count = dot(bilinear, counts);
 	let sum = l00.rgb * weights.x + l10.rgb * weights.y + l01.rgb * weights.z + l11.rgb * weights.w;
 	var gradient = vec3(0.);
-	if(DIRECTIONAL_LIGHTMAP){
+	if(DIRECTIONAL_LIGHTMAP && !visibility){
 		gradient = loadGradient(i00, p0, l00) * weights.x + loadGradient(i10, vec2(p1.x, p0.y), l10) * weights.y
 			+ loadGradient(i01, vec2(p0.x, p1.y), l01) * weights.z + loadGradient(i11, p1, l11) * weights.w;
 	}
-	let visibility = loadVisibility(i00, p0, l00) * weights.x + loadVisibility(i10, vec2(p1.x, p0.y), l10) * weights.y
-		+ loadVisibility(i01, vec2(p0.x, p1.y), l01) * weights.z + loadVisibility(i11, p1, l11) * weights.w;
 	let scale = count / weight;
-	return Lighting(vec4(sum * scale, count), gradient * scale, visibility * scale);
+	return Lighting(vec4(sum * scale, count), gradient * scale);
 }
 
-//the paths of a level at which the coarser level no longer counts, in ancestorWeights: see combine
+//the count of a level at which the coarser level no longer counts, in ancestorWeights: see combine
 const PRIOR_FADE = 8.;
-//and as a part of accumulationMax, whichever is less. A resolved texel holds accumulationMax paths: when PRIOR_FADE
+//and as a part of accumulationMax, whichever is less. A resolved texel holds accumulationMax: when PRIOR_FADE
 //ancestorWeights is that many or more (the low quality) it would never be without the coarser level, which is a
 //lookup of a level more for every pixel
 const PRIOR_FADE_ACCUMULATION = .75;
 
-//the paths from which a level is shown as it is, without the coarser level
-fn getPriorEnd() -> f32 {
-	return min(uniforms.ancestorWeight * PRIOR_FADE, uniforms.accumulationMax * PRIOR_FADE_ACCUMULATION);
+//the count from which a level is shown as it is, without the coarser level
+fn getPriorEnd(visibility: bool) -> f32 {
+	return min(getAncestorWeight(visibility) * PRIOR_FADE, getAccumulationMax(visibility) * PRIOR_FADE_ACCUMULATION);
 }
 
 //the lighting of a level, leaning on the smoother coarser level while it has few samples, like combine of resolveSpatialHash.wgsl.
-//The weight of the coarser level fades out towards getPriorEnd paths: a level that holds that many is not noisy, the coarser
+//The weight of the coarser level fades out towards getPriorEnd: a level that holds that many is not noisy, the coarser
 //one would only blur it. Alpha 0 when neither has lighting
-fn combine(fine: Lighting, coarse: Lighting) -> Lighting {
-	let priorEnd = getPriorEnd();
+fn combine(fine: Lighting, coarse: Lighting, visibility: bool) -> Lighting {
+	let priorEnd = getPriorEnd(visibility);
 	let f = fine.lighting;
 	let c = coarse.lighting;
 	if(f.w >= priorEnd || c.w == 0.){
 		return fine;
 	}
-	let priorWeight = min(c.w, uniforms.ancestorWeight) * (1. - f.w / priorEnd);
+	let priorWeight = min(c.w, getAncestorWeight(visibility)) * (1. - f.w / priorEnd);
 	let coarseScale = priorWeight / c.w;
-	return Lighting(vec4(f.xyz + c.xyz * coarseScale, f.w + priorWeight), fine.gradient + coarse.gradient * coarseScale, fine.visibility + coarse.visibility * coarseScale);
+	return Lighting(vec4(f.xyz + c.xyz * coarseScale, f.w + priorWeight), fine.gradient + coarse.gradient * coarseScale);
 }
 
-//the lighting of gather or combine without the path count in the rgb and in the gradient
+//the lighting of gather or combine without the count in the rgb and in the gradient
 fn normalizeLighting(l: Lighting) -> Lighting {
 	if(l.lighting.w == 0.){
-		return Lighting(vec4(0.), vec3(0.), vec3(0.));
+		return Lighting(vec4(0.), vec3(0.));
 	}
 	let scale = 1. / l.lighting.w;
-	return Lighting(vec4(l.lighting.xyz * scale, l.lighting.w), l.gradient * scale, l.visibility * scale);
+	return Lighting(vec4(l.lighting.xyz * scale, l.lighting.w), l.gradient * scale);
 }
 
-//between the 2 levels around the level of the pixel, so there is no seam where the level changes
-fn getLighting(surface: Surface, levelF: f32) -> Lighting {
+//between the 2 levels around levelF, so there is no seam where the level changes
+fn getLighting(surface: Surface, levelF: f32, visibility: bool) -> Lighting {
 	let level = u32(levelF);
-	let l0 = gather(surface, level);
-	let l1 = gather(surface, level + 1u);
-	let c0 = normalizeLighting(combine(l0, l1));
+	let l0 = gather(surface, level, visibility);
+	let l1 = gather(surface, level + 1u, visibility);
+	let c0 = normalizeLighting(combine(l0, l1, visibility));
 	//the third level is only the prior of the second: not looked up where that needs none, which is most pixels once
 	//the lighting has converged
 	var c1 = l1;
-	if(l1.lighting.w < getPriorEnd()){
-		c1 = combine(l1, gather(surface, level + 2u));
+	if(l1.lighting.w < getPriorEnd(visibility)){
+		c1 = combine(l1, gather(surface, level + 2u, visibility), visibility);
 	}
 	c1 = normalizeLighting(c1);
 	let t = fract(levelF);
@@ -260,33 +273,47 @@ fn getLighting(surface: Surface, levelF: f32) -> Lighting {
 	let w1 = select(0., t, c1.lighting.w > 0.);
 	if(w0 + w1 == 0.){
 		let has0 = c0.lighting.w > 0.;
-		return Lighting(vec4(select(c1.lighting.xyz, c0.lighting.xyz, has0), count), select(c1.gradient, c0.gradient, has0), select(c1.visibility, c0.visibility, has0));
+		return Lighting(vec4(select(c1.lighting.xyz, c0.lighting.xyz, has0), count), select(c1.gradient, c0.gradient, has0));
 	}
 	let w = 1. / (w0 + w1);
-	return Lighting(vec4((c0.lighting.xyz * w0 + c1.lighting.xyz * w1) * w, count), (c0.gradient * w0 + c1.gradient * w1) * w, (c0.visibility * w0 + c1.visibility * w1) * w);
+	return Lighting(vec4((c0.lighting.xyz * w0 + c1.lighting.xyz * w1) * w, count), (c0.gradient * w0 + c1.gradient * w1) * w);
 }
 
 /*
-1 of the 2 levels around the level of the pixel instead of both, the coarser one with the chance of its weight in
-getLighting. Over the pixels and the frames that is the same blend, the TAA pass averages it: so only with that pass,
-without it the noise shows where the levels differ (at the edge of a shadow). A level less to look up for every pixel,
-the resolve is about 1.5 times faster.
+1 of the 2 levels around levelF instead of both, the coarser one with the chance of its weight in getLighting. Over
+the pixels and the frames that is the same blend, the TAA pass averages it: so only with that pass, without it the
+noise shows where the levels differ (at the edge of a shadow). A level less to look up for every pixel, the resolve
+is about 1.5 times faster.
 noise: 0 to 1, different per pixel and per frame
  */
-fn getLightingStochastic(surface: Surface, levelF: f32, noise: f32) -> Lighting {
+fn getLightingStochastic(surface: Surface, levelF: f32, noise: f32, visibility: bool) -> Lighting {
 	let levelBase = u32(levelF);
 	let coarser = noise < fract(levelF);
 	let level = levelBase + select(0u, 1u, coarser);
-	var c = gather(surface, level);
+	var c = gather(surface, level, visibility);
 	//the level above it is only its prior, like the third level in getLighting
-	if(c.lighting.w < getPriorEnd()){
-		c = combine(c, gather(surface, level + 1u));
+	if(c.lighting.w < getPriorEnd(visibility)){
+		c = combine(c, gather(surface, level + 1u, visibility), visibility);
 	}
 	//a level without lighting doesn't show as a hole when the other one has it. The finer one already had the coarser as its prior
 	if(c.lighting.w == 0. && coarser){
-		c = gather(surface, levelBase);
+		c = gather(surface, levelBase, visibility);
 	}
 	return normalizeLighting(c);
+}
+
+//getLighting or getLightingStochastic, by uniforms.stochasticLevel
+fn getLevelLighting(surface: Surface, levelF: f32, noise: f32, visibility: bool) -> Lighting {
+	if(uniforms.stochasticLevel > .5){
+		return getLightingStochastic(surface, levelF, noise, visibility);
+	}
+	return getLighting(surface, levelF, visibility);
+}
+
+//the level of the indirect light of a pixel at levelF: indirectLevelOffset coarser than its visibility, see getCellTexels
+//in updateVirtualLightmap.wgsl
+fn getIndirectLevel(levelF: f32) -> f32 {
+	return min(levelF + round(uniforms.indirectLevelOffset), f32(LEVEL_MAX));
 }
 
 /*
@@ -331,13 +358,12 @@ fn getLightmapColor(uv: vec2<f32>) -> vec3<f32> {
 		return vec3(.5, 0., 0.);
 	}
 	let texelIndex = getTexelIndex(tileIndex, texel);
+	//either can be missing: a texel gets its visibility and its indirect light from the cells of other levels
 	let lighting = unpackLighting(lightingBuffer[texelIndex]);
-	if(lighting.a == 0.){
-		return vec3(0.);
-	}
 	let visibility = unpackVisibility(texelExtraBuffer[getTexelExtraIndex(texelIndex)]);
-	let sun = getSunLighting(uniforms.lightDirection, visibility);
-	return toneMap(mix(lighting.rgb, sun, uniforms.directionalProbability) * uniforms.exposure);
+	let indirect = select(vec3(0.), lighting.rgb, lighting.a > 0.);
+	let sun = getSunLighting(uniforms.lightDirection, select(vec3(0.), visibility.rgb, visibility.a > 0.));
+	return toneMap(mix(indirect, sun, uniforms.directionalProbability) * uniforms.exposure);
 }
 
 //showTraceSamplesMax: the cells that wanted to trace this frame as a part of traceCellsMax, black at 0 to white at 1, red
@@ -418,12 +444,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	if(uniforms.showFeedTiles > .5){
 		return vec4(getFeedColor(surface, albedo.xyz), 1.);
 	}
-	var texelLighting: Lighting;
-	if(uniforms.stochasticLevel > .5){
-		texelLighting = getLightingStochastic(surface, levelF, getNoise(coord));
-	}else{
-		texelLighting = getLighting(surface, levelF);
-	}
+	//the visibility of the sun at the level of the pixel, the indirect light at a coarser one (see getIndirectLevel). The
+	//same noise, so the stochastic levels of both pick the finer or the coarser one together
+	let noise = getNoise(coord);
+	let visibility = getLevelLighting(surface, levelF, noise, true).lighting;
+	let texelLighting = getLevelLighting(surface, getIndirectLevel(levelF), noise, false);
 	let lighting = texelLighting.lighting;
 	//no texel yet, only the case for a few frames after a reset or a disocclusion: the albedo with a dim light, like resolveSpatialHash.wgsl
 	var l = vec3(.5);
@@ -437,15 +462,17 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 			}
 		}
 		//the sun with the cosine of the shading normal, so the normal maps show per pixel. Where the surface itself faces
-		//away from the sun the visibility is 0, see getSeededSunVisibility in pathTrace.wgsl. Combined like
-		//combineLighting of pathTrace.wgsl
-		let sun = getSunLighting(ns, texelLighting.visibility);
+		//away from the sun the visibility is 0, see getSeededSunVisibility in pathTrace.wgsl. Half where it has none yet.
+		//Combined like combineLighting of pathTrace.wgsl
+		let sun = getSunLighting(ns, select(vec3(.5), visibility.rgb, visibility.w > 0.));
 		l = mix(indirect, sun, uniforms.directionalProbability);
 	}
 	//the lighting has no albedo, see getLighting in pathTrace.wgsl
 	var c = toneMap(albedo.xyz * l * uniforms.exposure);
 	if(uniforms.showHoles > .5 && lighting.w == 0.){
 		c = vec3(1., 0., 0.);
+	}else if(uniforms.showHoles > .5 && visibility.w == 0.){
+		c = vec3(1., 0., 1.);
 	}
 	let level = u32(levelF);
 	if(uniforms.showLevels > .5){
@@ -459,9 +486,17 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 		c = mix(c, tileColor * select(.7, 1., (texel.x + texel.y) % 2u == 0u), .5);
 	}
 	if(uniforms.showConverging > .5){
+		//the visibility texel of the pixel, and its indirect texel
 		let texel = getTexel(surface, level);
 		let tileIndex = findTile(surface.id, level, texel / TILE_SIZE);
-		if(tileIndex != TILE_NONE && unpackLighting(lightingBuffer[getTexelIndex(tileIndex, texel)]).a < uniforms.accumulationMax){
+		let indirectLevel = u32(getIndirectLevel(levelF));
+		let indirectTexel = getTexel(surface, indirectLevel);
+		let indirectTile = findTile(surface.id, indirectLevel, indirectTexel / TILE_SIZE);
+		let visibilityConverging = tileIndex != TILE_NONE
+			&& unpackVisibility(texelExtraBuffer[getTexelExtraIndex(getTexelIndex(tileIndex, texel))]).a < uniforms.directAccumulationMax;
+		let indirectConverging = indirectTile != TILE_NONE
+			&& unpackLighting(lightingBuffer[getTexelIndex(indirectTile, indirectTexel)]).a < uniforms.accumulationMax;
+		if(visibilityConverging || indirectConverging){
 			c = mix(c, vec3(1., 1., 0.), .5);
 		}
 	}
