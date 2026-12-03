@@ -57,6 +57,12 @@ struct Uniforms {
 	refineLevels : f32,
 	//the pixels with a fine visibility texel in cyan, see getPixelVisibility
 	showFineVisibility : f32,
+	//angular radius of the sun, for getPixelShadow
+	sunRadius : f32,
+	//1: the pixels whose texels varied trace their own shadow rays, see getPixelShadow
+	pixelShadowRays : f32,
+	//the shadow rays of such a pixel per frame
+	pixelShadowSamples : f32,
 }
 
 struct VertexInput {
@@ -388,6 +394,63 @@ fn getNoise(coord: vec2<u32>) -> f32 {
 	return fract(52.9829189 * fract(dot(p, vec2(.06711056, .00583715))));
 }
 
+/*
+pixelShadowRays: the texels the pixel interpolates the visibility of at the level of its texels varied (see
+isVisibilityVaried and addVisibilitySample in updateVirtualLightmap.wgsl): a shadow has an edge there. All 4 of the
+bilinear footprint, not only the texel of the pixel: the gather blends a varied texel into the pixels of its
+neighbours too
+ */
+fn isPixelVaried(surface: Surface, level: u32) -> bool {
+	let q = surface.position / getTexelSize(level) - .5;
+	let base = vec2<i32>(floor(q));
+	let last = getTexelCount(surface, level) - 1;
+	let texel0 = vec2<u32>(clamp(base, vec2(0), last));
+	let texel1 = vec2<u32>(clamp(base + 1, vec2(0), last));
+	var varied = false;
+	for(var i = 0u; i < 4u && !varied; i++){
+		let texel = vec2(select(texel0.x, texel1.x, (i & 1u) != 0u), select(texel0.y, texel1.y, (i & 2u) != 0u));
+		let tileIndex = findTile(surface.id, level, texel / TILE_SIZE);
+		if(tileIndex != TILE_NONE){
+			varied = isVisibilityVaried(texelExtraBuffer[getTexelExtraIndex(getTexelIndex(tileIndex, texel))]);
+		}
+	}
+	return varied;
+}
+
+//a direction to the sun disc, like sampleSunDirection of pathTrace.wgsl (which the resolve doesn't include, it has the
+//rest of the path tracer). r: uniform random numbers
+fn getSunDirection(r: vec2<f32>) -> vec3<f32> {
+	let l = uniforms.lightDirection;
+	let cosTheta = 1. - r.x * (1. - cos(uniforms.sunRadius));
+	let sinTheta = sqrt(max(1. - cosTheta * cosTheta, 0.));
+	let phi = 6.28318530718 * r.y;
+	let t = normalize(cross(l, select(vec3(0., 1., 0.), vec3(1., 0., 0.), abs(l.y) > .5)));
+	let b = cross(l, t);
+	return normalize((t * cos(phi) + b * sin(phi)) * sinTheta + l * cosTheta);
+}
+
+/*
+pixelShadowRays: the visibility of the sun of the pixel at p with normal n, traced: pixelShadowSamples shadow rays to
+random points of the sun disc, like getSeededSunVisibility of pathTrace.wgsl. For the pixels whose texels varied (see
+isPixelVaried), instead of the visibility of the texels: where a shadow has an edge it is sharp per pixel, and it
+follows the sun every frame. The noise of the penumbra is averaged by the TAA pass.
+noise: 0 to 1 per pixel and frame, the first random number of the first ray. The others from a hash
+ */
+fn getPixelShadow(p: vec3<f32>, n: vec3<f32>, coord: vec2<u32>, noise: f32) -> vec3<f32> {
+	let count = u32(clamp(uniforms.pixelShadowSamples, 1., 16.));
+	var sum = vec3(0.);
+	for(var i = 0u; i < count; i++){
+		let h = tilePcg(coord.x ^ tilePcg(coord.y ^ tilePcg(u32(uniforms.frame) * 16u + i)));
+		//the first number of the first ray is the interleaved gradient noise, the rest: golden ratio steps from it
+		let r = vec2(fract(noise + f32(i) * .618034), f32(h >> 8u) / 16777216.);
+		let l = getSunDirection(r);
+		if(dot(n, l) > 0.){
+			sum += getShadowTransmission(p + n * MIN_DIST, l);
+		}
+	}
+	return sum / f32(count);
+}
+
 //the lightmap as it is stored: the tile slots in rows, a square in the middle of the screen with black borders next to it.
 //The lighting without the albedo, the sun as on a surface that faces it. A slot is where the hash of its tile put it, so
 //neighbouring tiles are not neighbours on a face. Red tiles are empty slots, black texels are in a tile but no pixel
@@ -503,6 +566,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	if(visibility.w == 0. && visibilityLevel < indirectLevel){
 		visibility = getLevelLighting(surface, indirectLevel, noise, true).lighting;
 	}
+	//its own shadow rays where a shadow has an edge, see getPixelShadow
+	let traced = uniforms.pixelShadowRays > .5 && isPixelVaried(surface, u32(indirectLevel));
+	if(traced){
+		visibility = vec4(getPixelShadow(worldPosition, normalDepth.xyz, coord, noise), max(visibility.w, 1.));
+	}
 	let texelLighting = getLevelLighting(surface, indirectLevel, noise, false);
 	let lighting = texelLighting.lighting;
 	//no texel yet, only the case for a few frames after a reset or a disocclusion: the albedo with a dim light, like resolveSpatialHash.wgsl
@@ -540,10 +608,14 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 		let tileColor = vec3<f32>((vec3(tileHash(tile.x ^ tileHash(tile.y ^ tileHash(surface.id)))) >> vec3(0u, 8u, 16u)) & vec3(255u)) / 255.;
 		c = mix(c, tileColor * select(.7, 1., (texel.x + texel.y) % 2u == 0u), .5);
 	}
-	//the pixels whose visibility is of a fine texel, at twice the resolution (see getFineTexel in
-	//updateVirtualLightmap.wgsl), in cyan
-	if(uniforms.showFineVisibility > .5 && getPixelVisibility(surface, levelF).fine){
-		c = mix(c, vec3(0., 1., 1.), .5);
+	//the pixels whose visibility is of a fine texel (see getFineTexels in updateVirtualLightmap.wgsl) in cyan, the ones
+	//that trace their own shadow rays (see getPixelShadow) in orange
+	if(uniforms.showFineVisibility > .5){
+		if(traced){
+			c = mix(c, vec3(1., .5, 0.), .5);
+		}else if(getPixelVisibility(surface, levelF).fine){
+			c = mix(c, vec3(0., 1., 1.), .5);
+		}
 	}
 	if(uniforms.showConverging > .5){
 		//the visibility texel of the pixel, and its indirect texel

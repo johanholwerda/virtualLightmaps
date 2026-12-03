@@ -395,8 +395,16 @@ export default class VirtualLightmap {
     pgResolve.addParamBool('showTiles', false, pgResolveParams);
     //the pixels of texels that still take samples, that hold less than accumulationMax, in yellow
     pgResolve.addParamBool('showConverging', false, pgResolveParams);
-    //the pixels whose visibility is of a fine texel, at twice the resolution (see refineVisibility), in cyan
+    //the pixels whose visibility is of a fine texel (see refineVisibility) in cyan, the ones that trace their own shadow
+    //rays (see pixelShadowRays) in orange
     pgResolve.addParamBool('showFineVisibility', false, pgResolveParams);
+    //the pixels whose texels have an edge of a shadow (their visibility varied) trace their own shadow rays every frame,
+    //instead of reading the visibility of the texels: sharp per pixel, and it follows a moving sun at once. The TAA pass
+    //averages the noise of the penumbra. Costs a ray per pixel there, see getPixelShadow in resolveVirtualLightmap.wgsl
+    pgResolve.addParamBool('pixelShadowRays', false, pgResolveParams);
+    //the shadow rays per frame of such a pixel: less noise in the penumbra. At 1 the TAA pass leaves the penumbras
+    //speckled; 4 is smooth, about 1.5 ms more for the resolve in Sponza at 1080p (1: .4 ms)
+    pgResolve.addParamInt('pixelShadowSamples', 4, 1, 8, pgResolveParams);
     //only the feed (see rayFeedPaths), the rest unlit: the lighting of the feed texel of every pixel, more yellow the
     //less of rayFeedPaths paths it holds. Shows how much of the scene the rays have filled. What is in view stops
     //filling when the cells have lighting there: look at what was out of view before. See getFeedColor in

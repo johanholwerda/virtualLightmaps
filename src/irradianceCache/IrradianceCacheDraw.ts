@@ -163,7 +163,7 @@ export default class IrradianceCacheDraw {
     //the color of the noon sun, the day cycle makes it redder and dimmer near the horizon
     const directionalColor = pgRayTrace.addParamColor('directionalColor', new Vector3(1,.8,.6), sunParams);
     //angular radius of the sun in radians, softens the shadows. The real sun is .0047
-    pgRayTrace.addParamFloat('sunRadius', .02, 0, .2, params);
+    pgRayTrace.addParamFloat('sunRadius', .02, 0, .2, sunParams);
     //morning to evening and a quick night, see DayCycle
     this.dayCycle = new DayCycle(this.scene, sunParams.materials, directionalColor);
     this.dayCycle.init(pgRayTrace);
