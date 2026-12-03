@@ -278,10 +278,16 @@ per pixel, also where the texels are larger than their bumps: direct sun light, 
 1 side. Not light from 2 opposite sides, see gradientBuffer.
 Not the cosine of ns to the sun itself, which would be exact for the sun alone: the lighting of a texel is all of its
 light, and splitting it into a sun and the rest made pillars that get the sky from above and a sunlit floor from below
-take a sun from the wrong side, the joints of their stones dark instead of light
+take a sun from the wrong side, the joints of their stones dark instead of light.
+Where ns leans away from the light the first order goes below 0, as if all of the light came from 1 direction: the
+gradient is up to 1 / GRADIENT_COSINE_MIN long (a low sun on a pillar), so a bump that leans a little away from it
+was black, the side of a joint that faces away from the sun. The light it misses is the rest (the sky, the bounce of a
+sunlit floor), which the gradient can't tell apart. So below 1 it falls off as 1 / (1 - x) instead: the same value and
+slope at 0, but never 0, half at x = -1
  */
 fn getRelighting(n: vec3<f32>, ns: vec3<f32>, g: vec3<f32>) -> f32 {
-	return max(1. + dot(ns - n * dot(ns, n), g), 0.);
+	let x = dot(ns - n * dot(ns, n), g);
+	return select(1. / (1. - x), 1. + x, x >= 0.);
 }
 
 //interleaved gradient noise, moved every frame: a repeat of 64 frames
