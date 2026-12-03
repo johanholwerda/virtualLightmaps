@@ -130,7 +130,7 @@ export default class Scene {
     this.blueNoise = new BlueNoiseTexture2D16Bits(renderer, preloader);
     //the geometry and the normal maps of the materials that are used. Its UVs (of the textures) are the lightmap UVs too:
     //see LightmapMesh.createCharts
-    this.sponzaLoader = new GLBLoader(preloader, import('../data/sponza-palace/source/scene.glb?url'), json =>
+    this.sponzaLoader = new GLBLoader(preloader, import('../data/sponza/sponza.glb?url'), json =>
       (json.materials ?? []).filter((material: any) => material.normalTexture && !skipSponzaMaterial(material))
         .map((material: any) => json.textures[material.normalTexture.index].source));
     this.normalMaps = new NormalMaps(renderer);

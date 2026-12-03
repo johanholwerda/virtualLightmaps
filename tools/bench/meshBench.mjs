@@ -84,7 +84,7 @@ for (const [index, source] of sources.entries()) {
   });
 }
 
-const glbPath = path.join(repo, 'src/irradianceCache/data/sponza-palace/source/scene.glb');
+const glbPath = path.join(repo, 'src/irradianceCache/data/sponza/sponza.glb');
 const page = '<!doctype html><html><head><meta charset="utf-8"></head><body><script type="module" src="/page.js"></script></body></html>';
 const server = http.createServer((req, res) => {
   const url = decodeURIComponent(req.url.split('?')[0]);
