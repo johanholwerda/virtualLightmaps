@@ -62,8 +62,9 @@ struct Uniforms {
 //the values of uniforms.view, see VirtualLightmapView in VirtualLightmap.ts
 //the scene lit by the indirect light and the sun
 const VIEW_FULL = 0u;
-//lit by the indirect light only, or by the sun only: together they are VIEW_FULL
+//lit by the indirect light only, of the texels as they are: without getRelighting. VIEW_BENT_NORMALS is with it
 const VIEW_INDIRECT = 1u;
+//lit by the sun only: with VIEW_BENT_NORMALS it is VIEW_FULL
 const VIEW_DIRECT = 2u;
 //the light of VIEW_FULL without the albedo
 const VIEW_LIGHTING = 3u;
@@ -88,6 +89,9 @@ const VIEW_LIGHTMAP = 11u;
 //over VIEW_FULL: where the adaptive update filled the indirect texel of the pixel from a coarser level, see
 //getAdaptiveColor
 const VIEW_ADAPTIVE = 12u;
+//lit by the indirect light only, relit for the shading normal as in VIEW_FULL (see getRelighting): with VIEW_DIRECT it
+//is VIEW_FULL. Without DIRECTIONAL_LIGHTMAP as VIEW_INDIRECT
+const VIEW_BENT_NORMALS = 13u;
 
 struct VertexInput {
   @location(0) position : vec3<f32>,
@@ -655,7 +659,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	if(lighting.w > 0.){
 		let ns = loadShadingNormal(shadingNormalTexture, coord);
 		var indirect = lighting.xyz;
-		if(DIRECTIONAL_LIGHTMAP){
+		//not in VIEW_INDIRECT: that shows the light of the texels themselves
+		if(DIRECTIONAL_LIGHTMAP && view != VIEW_INDIRECT){
 			let luminance = getLuminance(indirect);
 			if(luminance > 0.){
 				indirect *= getRelighting(normalDepth.xyz, ns, texelLighting.gradient / luminance);
@@ -664,9 +669,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 		//the sun with the cosine of the shading normal, so the normal maps show per pixel. Where the surface itself faces
 		//away from the sun the visibility is 0, see getSeededSunVisibility in pathTrace.wgsl. Half where it has none yet.
 		//Combined like combineLighting of pathTrace.wgsl
-		//the parts the mix weighs, so VIEW_INDIRECT and VIEW_DIRECT add up to VIEW_FULL
+		//the parts the mix weighs, so VIEW_BENT_NORMALS and VIEW_DIRECT add up to VIEW_FULL
 		let sun = getSunLighting(ns, select(vec3(.5), visibility.rgb, visibility.w > 0.));
-		if(view == VIEW_INDIRECT){
+		if(view == VIEW_INDIRECT || view == VIEW_BENT_NORMALS){
 			l = indirect * (1. - uniforms.directionalProbability);
 		}else if(view == VIEW_DIRECT){
 			l = sun * uniforms.directionalProbability;

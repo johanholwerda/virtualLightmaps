@@ -54,8 +54,10 @@ const SHADOW_DETAIL_LANE_RAYS = [0, 2, 2, 4];
 //resolveVirtualLightmap.wgsl, picked by the draw mode, see IrradianceCacheDraw
 export enum VirtualLightmapView {
   FULL,
-  //the scene lit by the indirect light only, or by the sun only: together they are FULL
+  //the scene lit by the indirect light only, of the texels as they are: without the relighting for the normal maps
+  //(see getRelighting in resolveVirtualLightmap.wgsl). BENT_NORMALS is with it
   INDIRECT,
+  //by the sun only: with BENT_NORMALS it is FULL
   DIRECT,
   //the light of FULL without the albedo
   LIGHTING,
@@ -84,6 +86,10 @@ export enum VirtualLightmapView {
   //levels above, yellow from 1, and red where it is traced because its paths hit something near. See getAdaptiveColor
   //in resolveVirtualLightmap.wgsl
   ADAPTIVE,
+  //the scene lit by the indirect light only, relit for the shading normal of the pixel as in FULL (with
+  //DIRECTIONAL_LIGHTMAP, see getRelighting in resolveVirtualLightmap.wgsl): together with DIRECT it is FULL. Without
+  //DIRECTIONAL_LIGHTMAP as INDIRECT
+  BENT_NORMALS,
 }
 
 /*

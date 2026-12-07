@@ -25,6 +25,8 @@ import SceneEditor from "./scene/SceneEditor";
 enum DrawMode {
   VIRTUAL_LIGHTMAP,
   INDIRECT,
+  //the indirect light relit for the normal maps, as in VIRTUAL_LIGHTMAP
+  BENT_NORMALS,
   DIRECT,
   LIGHTING,
   SUN_VISIBILITY,
@@ -47,13 +49,14 @@ enum DrawMode {
 }
 
 //the options of the drawMode param, in the order of DrawMode
-const DRAW_MODE_NAMES = ['virtualLightmap', 'indirect', 'direct', 'lighting', 'sunVisibility', 'tiles', 'levels', 'converging',
+const DRAW_MODE_NAMES = ['virtualLightmap', 'indirect', 'bentNormals', 'direct', 'lighting', 'sunVisibility', 'tiles', 'levels', 'converging',
   'fineVisibility', 'adaptive', 'holes', 'feedTiles', 'lightmap', 'groundTruth', 'albedo', 'normal', 'shadingNormal', 'modelID', 'triangleIndex'];
 
 //the view of the virtual lightmap per draw mode, the other draw modes don't draw it
 const LIGHTMAP_VIEWS: Partial<Record<DrawMode, VirtualLightmapView>> = {
   [DrawMode.VIRTUAL_LIGHTMAP]: VirtualLightmapView.FULL,
   [DrawMode.INDIRECT]: VirtualLightmapView.INDIRECT,
+  [DrawMode.BENT_NORMALS]: VirtualLightmapView.BENT_NORMALS,
   [DrawMode.DIRECT]: VirtualLightmapView.DIRECT,
   [DrawMode.LIGHTING]: VirtualLightmapView.LIGHTING,
   [DrawMode.SUN_VISIBILITY]: VirtualLightmapView.SUN_VISIBILITY,
