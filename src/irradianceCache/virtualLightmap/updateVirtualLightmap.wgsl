@@ -510,7 +510,29 @@ the most influence on a point of the strokes whose reset frame is after lastSamp
 sampled then knows nothing of, or not all. A stroke is the whole drag, and it stays after the drag
  */
 fn getStrokeInfluence(p: vec3<f32>, n: vec3<f32>, model: u32, lastSampled: u32) -> f32 {
-	var influence = 0.;
+	return getStaleInfluence(getStrokeInfluences(p, n, model), lastSampled);
+}
+
+//the influence of a stroke (see getCapsuleInfluence) below which resetStaleTexel changes nothing: the cap of the count
+//of a texel it is reset to, DRAG_RETURN_PATHS / its third power, is then above the most a texel can hold
+//(CHANGING_COUNT_MAX), and above that of the visibility. Most cells of a view are not near a stroke
+const DRAG_INFLUENCE_MIN = .025;
+//the part of the frames a cell resets the 4 texels around its point instead of its own, see resetStaleTexels
+const FOOTPRINT_CHANCE = .25;
+
+//the reset frame of stroke i, 0 for no stroke, see dragStrokeB0
+fn getStrokeResetFrame(i: u32) -> u32 {
+	switch i {
+		case 1u: { return u32(uniforms.dragStrokeB1.w); }
+		case 2u: { return u32(uniforms.dragStrokeB2.w); }
+		case 3u: { return u32(uniforms.dragStrokeB3.w); }
+		default: { return u32(uniforms.dragStrokeB0.w); }
+	}
+}
+
+//the influence of each stroke on a point, see getCapsuleInfluence: 0 for no stroke
+fn getStrokeInfluences(p: vec3<f32>, n: vec3<f32>, model: u32) -> vec4<f32> {
+	var influences = vec4(0.);
 	for(var i = 0u; i < DRAG_STROKE_COUNT; i++){
 		var a = uniforms.dragStrokeA0;
 		var b = uniforms.dragStrokeB0;
@@ -520,10 +542,20 @@ fn getStrokeInfluence(p: vec3<f32>, n: vec3<f32>, model: u32, lastSampled: u32) 
 			case 3u: { a = uniforms.dragStrokeA3; b = uniforms.dragStrokeB3; }
 			default: {}
 		}
-		if(u32(b.w) <= lastSampled){
-			continue;
+		if(b.w > 0.){
+			influences[i] = getCapsuleInfluence(p, n, model, a.xyz, b.xyz, a.w, u32(uniforms.dragStrokeModels[i]));
 		}
-		influence = max(influence, getCapsuleInfluence(p, n, model, a.xyz, b.xyz, a.w, u32(uniforms.dragStrokeModels[i])));
+	}
+	return influences;
+}
+
+//the most of influences (of getStrokeInfluences) of the strokes whose reset frame is after lastSampled
+fn getStaleInfluence(influences: vec4<f32>, lastSampled: u32) -> f32 {
+	var influence = 0.;
+	for(var i = 0u; i < DRAG_STROKE_COUNT; i++){
+		if(getStrokeResetFrame(i) > lastSampled){
+			influence = max(influence, influences[i]);
+		}
 	}
 	return influence;
 }
@@ -863,12 +895,13 @@ fn getCachedLighting(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 		if(tileIndex != TILE_NONE){
 			let texelIndex = getTexelIndex(tileIndex, texel);
 			if(checkTime){
-				if(isStaleBounce(getLastSampled(getClaimIndex(texelIndex, CLAIM_INDIRECT)))){
+				let lastSampled = getLastSampled(getClaimIndex(texelIndex, CLAIM_INDIRECT));
+				if(isStaleBounce(lastSampled)){
 					continue;
 				}
-				//out of view since a drag that changed the lighting here, see markUsed
-				let used = atomicLoad(&tileTimeBuffer[tileIndex]);
-				if(used < uniforms.dragStrokeEnd && getStrokeInfluence(p, n, hitModelIndex, used) > DRAG_BOUNCE_INFLUENCE){
+				//not sampled since a drag that changed the lighting here, see resetStaleTexel. Per texel too: the floor
+				//under a dragged sphere is in a tile in view, but has no pixels
+				if(lastSampled < uniforms.dragStrokeEnd && getStrokeInfluence(p, n, hitModelIndex, lastSampled) > DRAG_BOUNCE_INFLUENCE){
 					continue;
 				}
 			}
@@ -1261,19 +1294,108 @@ the new levels are resolved, they take no samples, so they don't get the varied 
 as isPixelVaried in resolveVirtualLightmap.wgsl
  */
 fn isCellVaried() -> bool {
-	let q = cellSurface.position / getTexelSize(cellLevel) - .5;
-	let base = vec2<i32>(floor(q));
-	let last = getTexelCount(cellSurface, cellLevel) - 1;
-	let texel0 = vec2<u32>(clamp(base, vec2(0), last));
-	let texel1 = vec2<u32>(clamp(base + 1, vec2(0), last));
+	let footprint = getFootprint(cellLevel);
 	for(var i = 0u; i < 4u; i++){
-		let texel = vec2(select(texel0.x, texel1.x, (i & 1u) != 0u), select(texel0.y, texel1.y, (i & 2u) != 0u));
-		let tileIndex = find(cellSurface.id, cellLevel, texel / TILE_SIZE);
-		if(tileIndex != TILE_NONE && isVisibilityVaried(loadVisibilityWord(getTexelIndex(tileIndex, texel)))){
+		if(footprint[i] != TILE_NONE && isVisibilityVaried(loadVisibilityWord(footprint[i]))){
 			return true;
 		}
 	}
 	return false;
+}
+
+/*
+the 4 texels at level that the resolve interpolates at the point of the cell of the last getCellTexels (see gather in
+resolveVirtualLightmap.wgsl), as texel indices of getTexelIndex, TILE_NONE where the tile isn't there. Clamped to the
+face, so at its edge a texel can be in it twice. The tile of a texel is looked up once: the 4 are mostly in 1 tile
+ */
+fn getFootprint(level: u32) -> array<u32, 4> {
+	let q = cellSurface.position / getTexelSize(level) - .5;
+	let base = vec2<i32>(floor(q));
+	let last = getTexelCount(cellSurface, level) - 1;
+	let texel0 = vec2<u32>(clamp(base, vec2(0), last));
+	let texel1 = vec2<u32>(clamp(base + 1, vec2(0), last));
+	let t0 = texel0 / TILE_SIZE;
+	let t1 = texel1 / TILE_SIZE;
+	let i00 = find(cellSurface.id, level, t0);
+	var i10 = i00;
+	var i01 = i00;
+	var i11 = i00;
+	if(t1.x != t0.x){
+		i10 = find(cellSurface.id, level, vec2(t1.x, t0.y));
+		i11 = i10;
+	}
+	if(t1.y != t0.y){
+		i01 = find(cellSurface.id, level, vec2(t0.x, t1.y));
+		i11 = i01;
+		if(t1.x != t0.x){
+			i11 = find(cellSurface.id, level, t1);
+		}
+	}
+	let tiles = array<u32, 4>(i00, i10, i01, i11);
+	var result: array<u32, 4>;
+	for(var i = 0u; i < 4u; i++){
+		let texel = vec2(select(texel0.x, texel1.x, (i & 1u) != 0u), select(texel0.y, texel1.y, (i & 2u) != 0u));
+		result[i] = select(getTexelIndex(tiles[i], texel), TILE_NONE, tiles[i] == TILE_NONE);
+	}
+	return result;
+}
+
+/*
+the stale texels of the point of the cell of the last getCellTexels are reset (see resetStaleTexel, resetStaleFine):
+all 4 of the footprint at each level (see getFootprint), not only the texel the point is in. The resolve blends the
+texels next to a pixel in, and those can have no pixel of their own to be reset by: the floor under a sphere, around
+the line where it stands on it. After the sphere was dragged into the sun they kept the light of before it was there,
+and the resolve blended it into the pixels of the floor along the bottom of the sphere: a line of light in its shadow,
+seen from the side its shadow is on, and speckles where the fine texels had it. Paths read them as bounce light too.
+The texels of the cell (indices, cellLevels of them from cellLevel, see getCellTexels) only in FOOTPRINT_CHANCE of the
+frames, else the texel of the point: with the 4 at every level the claim pass took .37 instead of .23 ms after a drag
+(Sponza, 1080p, high), the claims of the texels it reads. The texels without pixels are still reset within a few
+frames. The fine texels below it (fineLevels of them, see getFineTexels; 0 where it has none) in every frame, few cells
+have them. footprint: this is a frame of the 4 for the cell
+ */
+fn resetStaleTexels(indices: array<u32, CELL_LEVELS_MAX>, cellLevels: u32, fineLevels: u32, footprint: bool) {
+	//the strokes once for the point, not per texel. Only the ones that can change a texel: most cells are out of their
+	//reach, they skip this
+	var influences = vec4(0.);
+	if(uniforms.dragStrokeEnd != 0u){
+		influences = getStrokeInfluences(cellPosition, cellNormal, cellModel);
+	}
+	let drag = any(influences > vec4(DRAG_INFLUENCE_MIN));
+	//as in resetStaleFine, which does nothing else
+	let sun = uniforms.lightChangeEnd != 0u && uniforms.lightChanging == 0u;
+	if(drag){
+		for(var i = 0u; i < cellLevels; i++){
+			if(!footprint){
+				if(indices[i] != TILE_NONE){
+					resetStaleTexel(indices[i], true, true, influences);
+				}
+				continue;
+			}
+			let texels = getFootprint(cellLevel + i);
+			for(var j = 0u; j < 4u; j++){
+				if(texels[j] != TILE_NONE){
+					resetStaleTexel(texels[j], true, true, influences);
+				}
+			}
+		}
+	}
+	if(!drag && !sun){
+		return;
+	}
+	for(var i = 0u; i < fineLevels; i++){
+		let texels = getFootprint(cellLevel - 1u - i);
+		for(var j = 0u; j < 4u; j++){
+			if(texels[j] == TILE_NONE){
+				continue;
+			}
+			if(sun){
+				resetStaleFine(texels[j]);
+			}
+			if(drag){
+				resetStaleTexel(texels[j], true, false, influences);
+			}
+		}
+	}
 }
 
 //the finest of getFineTexels the cell of the last getCellTexels bids on when it refines, TILE_NONE when it has none (the
@@ -1803,14 +1925,15 @@ It keeps DRAG_RETURN_PATHS paths where the influence is 1, and more by the third
 around a small model keep most of what they have, a texel in a shadow that came or went starts over. The visibility
 the same, in samples of sampleCount paths, so nothing where the influence is 1.
 The cell then bids on its texel, which is no longer resolved, so the frames of these texels are after the reset frame
-and this happens once. Called for the texels of the point of getCellTexels, by claim_main. visibility, indirect: the
-texel is one of the cell for that, see getCellTexels
+and this happens once. Called for the texels around the point of getCellTexels, see resetStaleTexels. visibility,
+indirect: the texel is one of the cell for that, see getCellTexels. influences: of the strokes on the point, see
+getStrokeInfluences
  */
-fn resetStaleTexel(index: u32, visibility: bool, indirect: bool) {
+fn resetStaleTexel(index: u32, visibility: bool, indirect: bool, influences: vec4<f32>) {
 	if(visibility){
 		let lastSampled = getLastSampled(getClaimIndex(index, CLAIM_VISIBILITY));
 		if(lastSampled < uniforms.dragStrokeEnd){
-			let influence = getStrokeInfluence(cellPosition, cellNormal, cellModel, lastSampled);
+			let influence = getStaleInfluence(influences, lastSampled);
 			if(influence > 0.){
 				capVisibility(index, DRAG_RETURN_PATHS / (influence * influence * influence) / f32(uniforms.sampleCount));
 			}
@@ -1819,7 +1942,7 @@ fn resetStaleTexel(index: u32, visibility: bool, indirect: bool) {
 	if(indirect){
 		let lastSampled = getLastSampled(getClaimIndex(index, CLAIM_INDIRECT));
 		if(lastSampled < uniforms.dragStrokeEnd){
-			let influence = getStrokeInfluence(cellPosition, cellNormal, cellModel, lastSampled);
+			let influence = getStaleInfluence(influences, lastSampled);
 			if(influence > 0.){
 				capTexel(index, DRAG_RETURN_PATHS / (influence * influence * influence));
 			}
@@ -1933,14 +2056,11 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 	let levelCount = getCellLevels();
 	let indices = getCellTexels(point, true, levelCount);
 	let levels = levelCount - 1u;
-	//before the counts of the texels are read below: a texel that is reset is not resolved
-	if(uniforms.dragStrokeEnd != 0u){
-		for(var i = 0u; i < levelCount; i++){
-			if(indices[i] != TILE_NONE){
-				resetStaleTexel(indices[i], true, true);
-			}
-		}
-	}
+	let key = getClaimKey(cellID);
+	//before the counts of the texels are read below: a texel that is reset is not resolved. And before isCellVaried, a
+	//reset clears the varied bit
+	let footprint = f32(tileHash(key ^ 0x2545F491u) >> 8u) / 16777216. < FOOTPRINT_CHANCE;
+	resetStaleTexels(indices, levelCount, 0u, footprint);
 	//the visibility around its texel varied (isCellVaried), so it bids on its finest fine texel instead, see getFineTexels. Not without
 	//that texel, when the lightmap is full there: then it is the texel of the cell
 	let texel = indices[0];
@@ -1953,18 +2073,10 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 		let varied = isCellVaried();
 		fines = getFineTexels(varied);
 		refined = varied && getFinestTexel(fines) != TILE_NONE;
-		for(var i = 0u; i < REFINE_LEVELS_MAX; i++){
-			if(fines[i] != TILE_NONE){
-				//before the count of the finest is read below, as for the drag resets
-				resetStaleFine(fines[i]);
-				if(uniforms.dragStrokeEnd != 0u){
-					resetStaleTexel(fines[i], true, false);
-				}
-			}
-		}
+		//before the count of the finest is read below, as for the texels of the cell
+		resetStaleTexels(indices, 0u, min(cellRefineLevels, cellLevel), true);
 	}
 	let countMax = getCountMax(point, refined, 0u);
-	let key = getClaimKey(cellID);
 
 	//not when it is resolved and not held below its maximum by the sun or a dragged model. The tiles were still marked as
 	//used above. The texel gets a sample this frame, from this cell or from the one that wins the bid, and the coarser
@@ -2261,14 +2373,8 @@ fn getLaneTexels(cellID: vec2<u32>, lane: u32, lanes: u32) -> LaneTexels {
 	if(finest == TILE_NONE){
 		return result;
 	}
-	for(var i = 0u; i < REFINE_LEVELS_MAX; i++){
-		if(result.fines[i] != TILE_NONE){
-			resetStaleFine(result.fines[i]);
-			if(uniforms.dragStrokeEnd != 0u){
-				resetStaleTexel(result.fines[i], true, false);
-			}
-		}
-	}
+	//of the point of the lane, which getCellTexels set
+	resetStaleTexels(texels, 0u, min(result.refineLevels, cellLevel), true);
 	result.countMax = getCountMax(result.point, true, 0u);
 	if(!result.countMax.directLevels && loadVisibility(finest).a >= uniforms.directAccumulationMax){
 		return result;
