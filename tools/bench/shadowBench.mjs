@@ -241,7 +241,7 @@ try {
       const { page, errs } = await open(s.url);
       const r = await page.evaluate(async (configs, runs, DETAILS, sets) => {
         const b = window.__bench;
-        b.mode('virtualLightmap');
+        b.mode('full');
         b.draw.taa.enabled.setValue(true);
         for (const [k, v] of sets) b.setU(k, v);
         b.go();

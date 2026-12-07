@@ -20,14 +20,10 @@ struct Uniforms {
 	//what is drawn: the lit scene, a part of its light or a debug view, one of the VIEW_ constants
 	view : f32,
 	accumulationMax : f32,
-	//a pixel reads 1 of the 2 levels around its level instead of both, see getLightingStochastic. Only with the TAA pass
+	//a pixel reads 1 of the 2 levels around its level instead of both, see getChannelsStochastic. Only with the TAA pass
 	stochasticLevel : f32,
-	//for the noise of stochasticLevel, and the parity of the counts in traceArgs
+	//for the noise of stochasticLevel
 	frame : f32,
-	//a square in the top left corner that shows how close the update is to traceSamplesMax, see getTraceLoadColor
-	showTraceSamplesMax : f32,
-	//the cells that can trace per frame, see VirtualLightmap.update
-	traceCellsMax : f32,
 	//of the update, for VIEW_FEED_TILES: the paths a feed texel holds and its size, see getFeedLevel
 	rayFeedPaths : f32,
 	feedTexelSize : f32,
@@ -57,6 +53,10 @@ struct Uniforms {
 	pixelShadowRays : f32,
 	//the shadow rays of such a pixel per frame
 	pixelShadowSamples : f32,
+	//texels along the side of the lightmap, which is square
+	lightmapSize : u32,
+	//the tiles the lightmap has room for: the slots of tileBuffer
+	tileCount : u32,
 }
 
 //the values of uniforms.view, see VirtualLightmapView in VirtualLightmap.ts
@@ -117,8 +117,6 @@ struct VertexOutput {
 //the normal with the normal maps, that getRelighting lights the pixel with. See includes/gBuffer.wgsl
 @group(0) @binding(8) var shadingNormalTexture: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read> bvhBuffer : array<BVHNode>;
-//the args of the trace pass, see traceArgs in updateVirtualLightmap.wgsl. Only for showTraceSamplesMax
-@group(0) @binding(13) var<storage, read> traceArgs : array<u32, 12>;
 
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
@@ -141,19 +139,19 @@ fn findTile(surface: u32, level: u32, tile: vec2<u32>) -> u32 {
 		if(existing == 0u){
 			break;
 		}
-		index = (index + 1u) % TILE_COUNT;
+		index = getNextSlot(index);
 	}
 	return TILE_NONE;
 }
 
 /*
 the texels hold 2 kinds of light, each with its own count (see texelExtraBuffer in updateVirtualLightmap.wgsl), which the
-functions below read and blend alike: visibility false the indirect light, a count of paths, true the visibility of the
+functions below read and blend alike, and together (see Channels): visibility false the indirect light, a count of paths, true the visibility of the
 sun, a count of samples. The pixel reads them at 2 levels, see fs_main
  */
 
 /*
-lighting: rgb and the count w, the rgb either times w (gather, combine) or not (getLighting).
+lighting: rgb and the count w, the rgb either times w (gather, combine) or not (normalizeLighting).
 gradient: of the indirect light with DIRECTIONAL_LIGHTMAP (see texelExtraBuffer in updateVirtualLightmap.wgsl), not over
 its luminance, and times w like the rgb: so the texels and the levels blend it like the rgb, and dividing it by the
 luminance of the rgb at the end is the gradient of the blend. 0 without DIRECTIONAL_LIGHTMAP and for the visibility
@@ -173,38 +171,24 @@ fn getAncestorWeight(visibility: bool) -> f32 {
 	return select(uniforms.ancestorWeight, uniforms.visibilityAncestorWeight, visibility);
 }
 
-//the light of a kind of a texel, at its place in its tile: rgb and its count. Nothing when the tile doesn't exist
-fn loadTexel(tileIndex: u32, tileTexel: vec2<u32>, visibility: bool) -> vec4<f32> {
-	if(tileIndex == TILE_NONE){
-		return vec4(0.);
-	}
-	let index = (tileIndex * TILE_SIZE + tileTexel.y) * TILE_SIZE + tileTexel.x;
-	if(visibility){
-		return unpackVisibility(texelExtraBuffer[getTexelExtraIndex(index)]);
-	}
-	return unpackLighting(lightingBuffer[index]);
-}
-
-//the gradient of the light of a texel, times the luminance of lighting: its lighting of loadTexel
-fn loadGradient(tileIndex: u32, tileTexel: vec2<u32>, lighting: vec4<f32>) -> vec3<f32> {
-	if(tileIndex == TILE_NONE || lighting.a == 0.){
-		return vec3(0.);
-	}
-	return unpackGradient(texelExtraBuffer[getTexelExtraIndex((tileIndex * TILE_SIZE + tileTexel.y) * TILE_SIZE + tileTexel.x) + 1u]) * getLuminance(lighting.rgb);
-}
-
 /*
-the light of a kind of the 4 texels of a level nearest to the surface point, bilinearly. The texels are clamped to the
-face, so the lighting of another face never blends in. The 4 texels are mostly in 1 tile, which is then looked up once:
-only at the border of a tile the other tiles are looked up too, each once.
-The weight of a texel is also its count, so a new texel with a few noisy samples fades in. Up to GATHER_COUNT_MAX of
-the accumulationMax of the kind: above that the texels count the same, else the lighting would stay close to that of
-the texel with the most samples until they all are resolved, as blocks instead of a gradient.
-Returns the lighting times the count, and the count: the counts of the texels, interpolated
+the 4 texels of a level nearest to the surface point, that gather interpolates bilinearly: their indices in
+lightingBuffer (as getTexelIndex, TILE_NONE where the tile doesn't exist) and their bilinear weights. The texels are
+clamped to the face, so the lighting of another face never blends in. The 4 texels are mostly in 1 tile, which is then
+looked up once: only at the border of a tile the other tiles are looked up too, each once. Both kinds of light of a
+texel are at its index, so the 2 kinds share the lookups, see Channels
  */
-const GATHER_COUNT_MAX = .25;
+struct Footprint {
+	indices : vec4<u32>,
+	bilinear : vec4<f32>,
+}
 
-fn gather(surface: Surface, level: u32, visibility: bool) -> Lighting {
+//the index of a texel of a footprint, at its place in its tile
+fn getFootprintIndex(tileIndex: u32, tileTexel: vec2<u32>) -> u32 {
+	return select((tileIndex * TILE_SIZE + tileTexel.y) * TILE_SIZE + tileTexel.x, TILE_NONE, tileIndex == TILE_NONE);
+}
+
+fn getFootprint(surface: Surface, level: u32) -> Footprint {
 	let q = surface.position / getTexelSize(level) - .5;
 	let base = vec2<i32>(floor(q));
 	let f = fract(q);
@@ -231,15 +215,49 @@ fn gather(surface: Surface, level: u32, visibility: bool) -> Lighting {
 		}
 	}
 
-	//written out per texel, a loop over the 4 is a little slower
 	let p0 = texel0 % TILE_SIZE;
 	let p1 = texel1 % TILE_SIZE;
-	let l00 = loadTexel(i00, p0, visibility);
-	let l10 = loadTexel(i10, vec2(p1.x, p0.y), visibility);
-	let l01 = loadTexel(i01, vec2(p0.x, p1.y), visibility);
-	let l11 = loadTexel(i11, p1, visibility);
+	let indices = vec4(getFootprintIndex(i00, p0), getFootprintIndex(i10, vec2(p1.x, p0.y)), getFootprintIndex(i01, vec2(p0.x, p1.y)), getFootprintIndex(i11, p1));
+	return Footprint(indices, vec4((1. - f.x) * (1. - f.y), f.x * (1. - f.y), (1. - f.x) * f.y, f.x * f.y));
+}
 
-	let bilinear = vec4((1. - f.x) * (1. - f.y), f.x * (1. - f.y), (1. - f.x) * f.y, f.x * f.y);
+//the light of a kind of the texel at index (see getFootprintIndex): rgb and its count. Nothing when its tile doesn't exist
+fn loadTexel(index: u32, visibility: bool) -> vec4<f32> {
+	if(index == TILE_NONE){
+		return vec4(0.);
+	}
+	if(visibility){
+		return unpackVisibility(texelExtraBuffer[getTexelExtraIndex(index)]);
+	}
+	return unpackLighting(lightingBuffer[index]);
+}
+
+//the gradient of the light of a texel, times the luminance of lighting: its lighting of loadTexel
+fn loadGradient(index: u32, lighting: vec4<f32>) -> vec3<f32> {
+	if(index == TILE_NONE || lighting.a == 0.){
+		return vec3(0.);
+	}
+	return unpackGradient(texelExtraBuffer[getTexelExtraIndex(index) + 1u]) * getLuminance(lighting.rgb);
+}
+
+/*
+the light of a kind of the 4 texels of a footprint, bilinearly.
+The weight of a texel is also its count, so a new texel with a few noisy samples fades in. Up to GATHER_COUNT_MAX of
+the accumulationMax of the kind: above that the texels count the same, else the lighting would stay close to that of
+the texel with the most samples until they all are resolved, as blocks instead of a gradient.
+Returns the lighting times the count, and the count: the counts of the texels, interpolated
+ */
+const GATHER_COUNT_MAX = .25;
+
+fn gather(footprint: Footprint, visibility: bool) -> Lighting {
+	//written out per texel, a loop over the 4 is a little slower
+	let i = footprint.indices;
+	let l00 = loadTexel(i.x, visibility);
+	let l10 = loadTexel(i.y, visibility);
+	let l01 = loadTexel(i.z, visibility);
+	let l11 = loadTexel(i.w, visibility);
+
+	let bilinear = footprint.bilinear;
 	let counts = vec4(l00.a, l10.a, l01.a, l11.a);
 	let weights = bilinear * min(counts, vec4(getAccumulationMax(visibility) * GATHER_COUNT_MAX));
 	let weight = weights.x + weights.y + weights.z + weights.w;
@@ -250,8 +268,8 @@ fn gather(surface: Surface, level: u32, visibility: bool) -> Lighting {
 	let sum = l00.rgb * weights.x + l10.rgb * weights.y + l01.rgb * weights.z + l11.rgb * weights.w;
 	var gradient = vec3(0.);
 	if(DIRECTIONAL_LIGHTMAP && !visibility){
-		gradient = loadGradient(i00, p0, l00) * weights.x + loadGradient(i10, vec2(p1.x, p0.y), l10) * weights.y
-			+ loadGradient(i01, vec2(p0.x, p1.y), l01) * weights.z + loadGradient(i11, p1, l11) * weights.w;
+		gradient = loadGradient(i.x, l00) * weights.x + loadGradient(i.y, l10) * weights.y
+			+ loadGradient(i.z, l01) * weights.z + loadGradient(i.w, l11) * weights.w;
 	}
 	let scale = count / weight;
 	return Lighting(vec4(sum * scale, count), gradient * scale);
@@ -293,22 +311,67 @@ fn normalizeLighting(l: Lighting) -> Lighting {
 	return Lighting(vec4(l.lighting.xyz * scale, l.lighting.w), l.gradient * scale);
 }
 
-//between the 2 levels around levelF, so there is no seam where the level changes
-fn getLighting(surface: Surface, levelF: f32, visibility: bool) -> Lighting {
-	let level = u32(levelF);
-	let l0 = gather(surface, level, visibility);
-	let l1 = gather(surface, level + 1u, visibility);
-	let c0 = normalizeLighting(combine(l0, l1, visibility));
-	//the third level is only the prior of the second: not looked up where that needs none, which is most pixels once
-	//the lighting has converged
-	var c1 = l1;
-	if(l1.lighting.w < getPriorEnd(visibility)){
-		c1 = combine(l1, gather(surface, level + 2u, visibility), visibility);
+/*
+the 2 kinds of light of the texels together, at a level or at the levels around levelF, as the functions below read them:
+the indirect light and the visibility of the sun. They share the tile lookups of a level (getFootprint), the probes of
+the hash table. Each kind is combined with its own prior, filled from another level where it has nothing and blended as
+on its own, so it is the same as a lookup of that kind alone. A level that only 1 kind needs (its prior, or where it has
+nothing) loads the texels of that kind only: the 2 kinds are in different buffers, and loads of the other kind that
+change nothing made it as slow as separate lookups. So the probes are not most of the cost: the shared lookup of the
+visibility at the level of the texels saved about .03 ms of the .1 ms it took (Sponza, 1080p)
+ */
+struct Channels {
+	indirect : Lighting,
+	visibility : Lighting,
+}
+
+//the kinds of the texels at a level: x the indirect light, y the visibility. Nothing for a kind that is false
+fn gatherChannels(surface: Surface, level: u32, kinds: vec2<bool>) -> Channels {
+	let footprint = getFootprint(surface, level);
+	var c = Channels(Lighting(vec4(0.), vec3(0.)), Lighting(vec4(0.), vec3(0.)));
+	if(kinds.x){
+		c.indirect = gather(footprint, false);
 	}
-	c1 = normalizeLighting(c1);
-	let t = fract(levelF);
+	if(kinds.y){
+		c.visibility = gather(footprint, true);
+	}
+	return c;
+}
+
+//combine of each kind. A kind of coarse that wasn't gathered changes nothing
+fn combineChannels(fine: Channels, coarse: Channels) -> Channels {
+	return Channels(combine(fine.indirect, coarse.indirect, false), combine(fine.visibility, coarse.visibility, true));
+}
+
+fn normalizeChannels(c: Channels) -> Channels {
+	return Channels(normalizeLighting(c.indirect), normalizeLighting(c.visibility));
+}
+
+//the kinds of c that lean on the coarser level, see combine. indirect: c has the indirect light, else the visibility only
+fn getPriorKinds(c: Channels, indirect: bool) -> vec2<bool> {
+	return vec2(indirect && c.indirect.lighting.w < getPriorEnd(false), c.visibility.lighting.w < getPriorEnd(true));
+}
+
+//the kinds of c without lighting, see getPriorKinds
+fn getEmptyKinds(c: Channels, indirect: bool) -> vec2<bool> {
+	return vec2(indirect && c.indirect.lighting.w == 0., c.visibility.lighting.w == 0.);
+}
+
+//the kinds of c without lighting from other
+fn fillEmpty(c: Channels, other: Channels) -> Channels {
+	var r = c;
+	if(c.indirect.lighting.w == 0.){
+		r.indirect = other.indirect;
+	}
+	if(c.visibility.lighting.w == 0.){
+		r.visibility = other.visibility;
+	}
+	return r;
+}
+
+//the normalized lighting of 2 levels, the coarser one at t. A level without lighting doesn't fade to black
+fn blendLevels(c0: Lighting, c1: Lighting, t: f32) -> Lighting {
 	let count = max(c0.lighting.w, c1.lighting.w);
-	//a level without lighting doesn't fade to black
 	let w0 = select(0., 1. - t, c0.lighting.w > 0.);
 	let w1 = select(0., t, c1.lighting.w > 0.);
 	if(w0 + w1 == 0.){
@@ -319,41 +382,73 @@ fn getLighting(surface: Surface, levelF: f32, visibility: bool) -> Lighting {
 	return Lighting(vec4((c0.lighting.xyz * w0 + c1.lighting.xyz * w1) * w, count), (c0.gradient * w0 + c1.gradient * w1) * w);
 }
 
+//between the 2 levels around levelF, so there is no seam where the level changes. indirect: see getPriorKinds
+fn getChannels(surface: Surface, levelF: f32, indirect: bool) -> Channels {
+	let level = u32(levelF);
+	let kinds = vec2(indirect, true);
+	let l0 = gatherChannels(surface, level, kinds);
+	let l1 = gatherChannels(surface, level + 1u, kinds);
+	let c0 = normalizeChannels(combineChannels(l0, l1));
+	//the third level is only the prior of the second: not looked up where that needs none, which is most pixels once
+	//the lighting has converged
+	var c1 = l1;
+	let prior = getPriorKinds(l1, indirect);
+	if(any(prior)){
+		c1 = combineChannels(l1, gatherChannels(surface, level + 2u, prior));
+	}
+	c1 = normalizeChannels(c1);
+	let t = fract(levelF);
+	return Channels(blendLevels(c0.indirect, c1.indirect, t), blendLevels(c0.visibility, c1.visibility, t));
+}
+
 /*
-1 of the 2 levels around levelF instead of both, the coarser one with the chance of its weight in getLighting. Over
+1 of the 2 levels around levelF instead of both, the coarser one with the chance of its weight in getChannels. Over
 the pixels and the frames that is the same blend, the TAA pass averages it: so only with that pass, without it the
 noise shows where the levels differ (at the edge of a shadow). A level less to look up for every pixel, the resolve
 is about 1.5 times faster.
-noise: 0 to 1, different per pixel and per frame
+noise: 0 to 1, different per pixel and per frame. indirect: see getPriorKinds
  */
-fn getLightingStochastic(surface: Surface, levelF: f32, noise: f32, visibility: bool) -> Lighting {
+fn getChannelsStochastic(surface: Surface, levelF: f32, noise: f32, indirect: bool) -> Channels {
 	let levelBase = u32(levelF);
 	let coarser = noise < fract(levelF);
 	let level = levelBase + select(0u, 1u, coarser);
-	var c = gather(surface, level, visibility);
-	//the level above it is only its prior, like the third level in getLighting
-	if(c.lighting.w < getPriorEnd(visibility)){
-		c = combine(c, gather(surface, level + 1u, visibility), visibility);
+	var c = gatherChannels(surface, level, vec2(indirect, true));
+	//the level above it is only its prior, like the third level in getChannels
+	let prior = getPriorKinds(c, indirect);
+	if(any(prior)){
+		c = combineChannels(c, gatherChannels(surface, level + 1u, prior));
 	}
 	//a level without lighting doesn't show as a hole when the other one has it. The finer one already had the coarser as its prior
-	if(c.lighting.w == 0. && coarser){
-		c = gather(surface, levelBase, visibility);
+	if(coarser && any(getEmptyKinds(c, indirect))){
+		c = fillEmpty(c, gatherChannels(surface, levelBase, getEmptyKinds(c, indirect)));
 	}
 	//neither, nor the level above: with the adaptive update the paths go to the level above those first, the 2 below it
-	//have nothing while it fills (see getAdaptiveLevel in updateVirtualLightmap.wgsl). getLighting has it as the prior
+	//have nothing while it fills (see getAdaptiveLevel in updateVirtualLightmap.wgsl). getChannels has it as the prior
 	//of the coarser level
-	if(ADAPTIVE_LIGHTMAP && c.lighting.w == 0.){
-		c = gather(surface, levelBase + 2u, visibility);
+	if(ADAPTIVE_LIGHTMAP && any(getEmptyKinds(c, indirect))){
+		c = fillEmpty(c, gatherChannels(surface, levelBase + 2u, getEmptyKinds(c, indirect)));
 	}
-	return normalizeLighting(c);
+	return normalizeChannels(c);
 }
 
-//getLighting or getLightingStochastic, by uniforms.stochasticLevel
-fn getLevelLighting(surface: Surface, levelF: f32, noise: f32, visibility: bool) -> Lighting {
+//getChannels or getChannelsStochastic, by uniforms.stochasticLevel
+fn getLevelChannels(surface: Surface, levelF: f32, noise: f32, indirect: bool) -> Channels {
 	if(uniforms.stochasticLevel > .5){
-		return getLightingStochastic(surface, levelF, noise, visibility);
+		return getChannelsStochastic(surface, levelF, noise, indirect);
 	}
-	return getLighting(surface, levelF, visibility);
+	return getChannels(surface, levelF, indirect);
+}
+
+/*
+the pixel has fine visibility texels (see getVisibilityLevel): the footprint at the level below its texels (level, the
+level of getIndirectLevel) has a tile. The update adds the tiles of all the fine levels of a point together (see
+getFineTexels in updateVirtualLightmap.wgsl), and the footprint of a level is inside that of the level above it: so
+without a tile there, the finer levels have none either. Most pixels are not at the edge of a shadow: 1 lookup instead
+of the 2 or 3 gathers of the fine levels that find nothing, each a probe of the hash table up to an empty slot. The
+resolve was about 1.1 times faster
+ */
+fn hasFineTiles(surface: Surface, level: u32) -> bool {
+	return level > 0u && any(getFootprint(surface, level - 1u).indices != vec4(TILE_NONE));
 }
 
 //the level of the texels of a pixel at levelF, of its indirect light and its visibility where that doesn't vary:
@@ -447,18 +542,10 @@ bilinear footprint, not only the texel of the pixel: the gather blends a varied 
 neighbours too
  */
 fn isPixelVaried(surface: Surface, level: u32) -> bool {
-	let q = surface.position / getTexelSize(level) - .5;
-	let base = vec2<i32>(floor(q));
-	let last = getTexelCount(surface, level) - 1;
-	let texel0 = vec2<u32>(clamp(base, vec2(0), last));
-	let texel1 = vec2<u32>(clamp(base + 1, vec2(0), last));
+	let indices = getFootprint(surface, level).indices;
 	var varied = false;
-	for(var i = 0u; i < 4u && !varied; i++){
-		let texel = vec2(select(texel0.x, texel1.x, (i & 1u) != 0u), select(texel0.y, texel1.y, (i & 2u) != 0u));
-		let tileIndex = findTile(surface.id, level, texel / TILE_SIZE);
-		if(tileIndex != TILE_NONE){
-			varied = isVisibilityVaried(texelExtraBuffer[getTexelExtraIndex(getTexelIndex(tileIndex, texel))]);
-		}
+	for(var i = 0u; i < 4u; i++){
+		varied = varied || (indices[i] != TILE_NONE && isVisibilityVaried(texelExtraBuffer[getTexelExtraIndex(indices[i])]));
 	}
 	return varied;
 }
@@ -507,8 +594,8 @@ fn getLightmapColor(uv: vec2<f32>) -> vec3<f32> {
 	if(any(p < vec2(0.)) || any(p >= vec2(1.))){
 		return vec3(0.);
 	}
-	let tilesPerSide = LIGHTMAP_SIZE / TILE_SIZE;
-	let texel = vec2<u32>(p * f32(LIGHTMAP_SIZE));
+	let tilesPerSide = uniforms.lightmapSize / TILE_SIZE;
+	let texel = vec2<u32>(p * f32(uniforms.lightmapSize));
 	let tile = texel / TILE_SIZE;
 	let tileIndex = tile.y * tilesPerSide + tile.x;
 	if(tileBuffer[tileIndex] == 0u){
@@ -521,21 +608,6 @@ fn getLightmapColor(uv: vec2<f32>) -> vec3<f32> {
 	let indirect = select(vec3(0.), lighting.rgb, lighting.a > 0.);
 	let sun = getSunLighting(uniforms.lightDirection, select(vec3(0.), visibility.rgb, visibility.a > 0.));
 	return toneMap(mix(indirect, sun, uniforms.directionalProbability) * uniforms.exposure);
-}
-
-//showTraceSamplesMax: the cells that wanted to trace this frame as a part of traceCellsMax, black at 0 to white at 1, red
-//when over it: then cells were left out, see select_main in updateVirtualLightmap.wgsl. In a blue frame, so black shows
-//on a dark scene. Read here, after the update of the frame, so it is the count of this frame
-fn getTraceLoadColor(p: vec2<f32>, side: f32) -> vec3<f32> {
-	let border = max(1., side / 16.);
-	if(any(p < vec2(border)) || any(p >= vec2(side - border))){
-		return vec3(0., .4, 1.);
-	}
-	let wanted = f32(traceArgs[4u + (u32(uniforms.frame) & 1u)]);
-	if(wanted > uniforms.traceCellsMax){
-		return vec3(1., 0., 0.);
-	}
-	return vec3(wanted / max(uniforms.traceCellsMax, 1.));
 }
 
 //the unlit albedo of VIEW_FEED_TILES
@@ -601,14 +673,6 @@ fn getAdaptiveColor(c: vec3<f32>, surface: Surface, level: u32) -> vec3<f32> {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-	//before the other modes return, so it shows in all of them. The load only for the pixels of the square
-	if(uniforms.showTraceSamplesMax > .5){
-		let p = input.uv * uniforms.resolution;
-		let side = round(uniforms.resolution.y * .04);
-		if(all(p < vec2(side))){
-			return vec4(getTraceLoadColor(p, side), 1.);
-		}
-	}
 	let view = u32(uniforms.view);
 	if(view == VIEW_LIGHTMAP){
 		return vec4(getLightmapColor(input.uv), 1.);
@@ -633,14 +697,20 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	}
 	//the indirect light at the level of the texels of the pixel (see getIndirectLevel), the visibility of the sun at
 	//finer ones where it varies (see getVisibilityLevel), else at that level too. The same noise, so the stochastic
-	//levels of both pick the finer or the coarser one together
+	//levels of both pick the finer or the coarser one together. Both kinds at the level of the texels in 1 lookup, see
+	//Channels
 	let noise = getNoise(coord);
 	let indirectLevel = getIndirectLevel(levelF);
 	let visibilityLevel = getVisibilityLevel(levelF);
-	var visibility = getLevelLighting(surface, visibilityLevel, noise, true).lighting;
-	//no fine texels: a level or 2 above the fine levels that were gathered
-	if(visibility.w == 0. && visibilityLevel < indirectLevel){
-		visibility = getLevelLighting(surface, indirectLevel, noise, true).lighting;
+	let channels = getLevelChannels(surface, indirectLevel, noise, true);
+	let texelLighting = channels.indirect;
+	var visibility = channels.visibility.lighting;
+	//the fine texels, where there are (see hasFineTiles) and they have samples
+	if(visibilityLevel < indirectLevel && hasFineTiles(surface, u32(indirectLevel))){
+		let fine = getLevelChannels(surface, visibilityLevel, noise, false).visibility.lighting;
+		if(fine.w > 0.){
+			visibility = fine;
+		}
 	}
 	//its own shadow rays where a shadow has an edge, see getPixelShadow. Every pixel at a pixelShadowRays of 2, which
 	//the param doesn't set: a reference of the visibility for tools/bench/shadowBench.mjs
@@ -648,7 +718,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	if(traced){
 		visibility = vec4(getPixelShadow(worldPosition, normalDepth.xyz, coord, noise), max(visibility.w, 1.));
 	}
-	let texelLighting = getLevelLighting(surface, indirectLevel, noise, false);
 	let lighting = texelLighting.lighting;
 	//the sun visibility as it is, half where it has none yet
 	if(view == VIEW_SUN_VISIBILITY){

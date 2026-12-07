@@ -1,11 +1,7 @@
 //the surfaces, texels and tiles of the virtual lightmap, see VirtualLightmap.ts. Needs rayTraceScene.wgsl (Model),
-//sceneBuffer and uniforms.cameraPosition, pixelSize, texelsPerPixel, texelSizeMin, levelAngle and feedTexelSize, and
-//for getSunLighting the uniforms of the sun
+//sceneBuffer and uniforms.cameraPosition, pixelSize, texelsPerPixel, texelSizeMin, levelAngle, feedTexelSize and
+//tileCount, and for getSunLighting the uniforms of the sun
 
-//texels along the side of the lightmap, which is square
-override LIGHTMAP_SIZE: u32;
-//the tiles the lightmap has room for
-override TILE_COUNT: u32;
 //texels along the side of a tile
 override TILE_SIZE: u32;
 //true: a texel also holds how its indirect light changes with the normal (texelExtraBuffer of updateVirtualLightmap.wgsl),
@@ -164,7 +160,12 @@ fn getTexel(surface: Surface, level: u32) -> vec2<u32> {
 fn getTileKey(surface: u32, level: u32, tile: vec2<u32>) -> vec2<u32> {
 	let key = max(tileHash(tile.x ^ tileHash(tile.y ^ tileHash(surface ^ tileHash(level)))), 1u);
 	let slot = tilePcg(tile.x + tilePcg(tile.y + tilePcg(surface + tilePcg(level))));
-	return vec2(key, slot % TILE_COUNT);
+	return vec2(key, slot % uniforms.tileCount);
+}
+
+//the slot after slot in the probe sequence of a tile, which wraps around at the end of tileBuffer
+fn getNextSlot(slot: u32) -> u32 {
+	return select(slot + 1u, 0u, slot + 1u >= uniforms.tileCount);
 }
 
 //the index in lightingBuffer of a texel of the face, in the tile at tileIndex

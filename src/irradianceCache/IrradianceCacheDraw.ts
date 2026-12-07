@@ -49,7 +49,7 @@ enum DrawMode {
 }
 
 //the options of the drawMode param, in the order of DrawMode
-const DRAW_MODE_NAMES = ['virtualLightmap', 'indirect', 'bentNormals', 'direct', 'lighting', 'sunVisibility', 'tiles', 'levels', 'converging',
+const DRAW_MODE_NAMES = ['full', 'indirect', 'bentNormals', 'direct', 'lighting', 'sunVisibility', 'tiles', 'levels', 'converging',
   'fineVisibility', 'adaptive', 'holes', 'feedTiles', 'lightmap', 'groundTruth', 'albedo', 'normal', 'shadingNormal', 'modelID', 'triangleIndex'];
 
 //the view of the virtual lightmap per draw mode, the other draw modes don't draw it
@@ -248,6 +248,9 @@ export default class IrradianceCacheDraw {
     //the pivot is drawn after the TAA, without the jitter so it doesn't shake. The next frame resets it anyway
     this.camera.projection.resetJitter();
     this.sceneEditor.draw();
+
+    //the debug panel of the virtual lightmap over everything, see its rayGraph param
+    if(lightmapView !== undefined) this.virtualLightmap.drawRayGraph(finalDestination);
   }
 
   //the draw modes of the virtual lightmap get a TAA pass, they resolve the lighting per pixel. Not the views of the raw

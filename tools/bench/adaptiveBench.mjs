@@ -18,13 +18,18 @@
 //   60, the error against a reference converged with the sun where it ends (off, after --refFrames frames), and the
 //   flicker, the mean change of a pixel from a frame to the next over the last 16 frames
 // cost: the GPU ms per frame and per pass with the day cycle on, the configs in turns in 1 page, --runs times
+// resolve: the GPU ms of the resolve pass alone, for configs that only set uniforms of the resolve: they share the
+//   lightmap, so they take turns every few frames without a reset, and the median per config is far less noisy than
+//   cost. With the day cycle on (--still: off, after it converged), TAA on (the stochastic levels), --frames per config.
+//   --diff: then also the full and the sunVisibility view of every config without TAA and stochastic levels, in the same
+//   lightmap, against the first config: a config that should look the same differs no more than a second first config
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer } from 'vite';
 import { repo, outDir, getArgs, getTree, removeTrees, launchChrome, safeName } from './shared.mjs';
 
 const { args, option, flag } = getArgs();
-const command = ['look', 'converge', 'sun', 'cost', 'diff'].includes(args[0]) ? args[0] : 'converge';
+const command = ['look', 'converge', 'sun', 'cost', 'diff', 'resolve'].includes(args[0]) ? args[0] : 'converge';
 const source = option('source', 'work');
 const viewNames = option('views', 'start,sphere').split(',');
 const configs = option('configs', 'off,off,on').split(',').map(c => {
@@ -101,7 +106,8 @@ const SETUP = `(() => {
     return out;
   };
   b.toB64 = (f) => { const u = new Uint8Array(f.length); for (let i = 0; i < f.length; i++) u[i] = Math.round(f[i]); let s = ''; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768)); return btoa(s); };
-  b.mode = (name) => b.draw.drawMode.setValue(b.modeNames.indexOf(name));
+  //full was virtualLightmap in older sources
+  b.mode = (name) => b.draw.drawMode.setValue(b.modeNames.indexOf(name == 'full' && !b.modeNames.includes('full') ? 'virtualLightmap' : name));
   //the cells of the screen, and the most that trace per frame (see VirtualLightmap.update)
   b.cells = () => { const c = b.vl.cellSize; return Math.ceil(1920 / c) * Math.ceil(1080 / c); };
   b.traceCellsMax = () => Math.max(1, Math.floor(b.vl.traceSamplesMax.value * 1000 / b.vl.sampleCount.value));
@@ -162,7 +168,8 @@ try {
   });
   await server.listen();
   const url = `http://127.0.0.1:${server.httpServer.address().port}/__bench.html`;
-  browser = await launchChrome(option, flag, [], { width: 1920, height: 1080 });
+  //--scale 2: the device pixel ratio, 3840x2160 (the crops stay in css pixels)
+  browser = await launchChrome(option, flag, [], { width: 1920, height: 1080, deviceScaleFactor: parseFloat(option('scale', '1')) });
 
   //a page with the shaders compiled, TAA off and the draw mode set
   const open = async () => {
@@ -213,7 +220,7 @@ try {
       const view = VIEWS[viewName];
       for (const config of configs) {
         const { page, errs } = await open();
-        for (const mode of ['indirect', 'adaptive', 'virtualLightmap']) {
+        for (const mode of ['indirect', 'adaptive', 'full']) {
           await page.evaluate(async (view, uniforms, frames, mode, first) => {
             const b = window.__bench;
             b.mode(mode);
@@ -358,13 +365,89 @@ try {
     console.log('written', file);
   }
 
+  if (command == 'resolve') {
+    const still = flag('still');
+    const diffTaa = flag('diffTaa');
+    const diff = flag('diff') || diffTaa;
+    for (const viewName of viewNames) {
+      const view = VIEWS[viewName];
+      const { page, errs } = await open();
+      let r = await page.evaluate(async (view, configs, frames, still, diff, diffTaa) => {
+        const b = window.__bench;
+        b.mode('full');
+        b.draw.taa.enabled.setValue(true);
+        b.look(view);
+        b.draw.dayCycle.enabled.setValue(!still);
+        b.go();
+        b.vl.resetLighting();
+        await b.wait(still ? 15000 : 4000);
+        const profiler = b.ic.renderer.profiler;
+        const out = configs.map(() => []);
+        const turn = 8;
+        //the frames a config was set in: the profiler reports a frame a few frames late, so the first of a turn is left out
+        let current = -1, skip = 0;
+        const cb = (totalMs, labels, passMs) => {
+          const i = labels.indexOf('blit resolveVirtualLightmap');
+          if (current >= 0 && skip-- <= 0 && i >= 0) out[current].push(passMs[i]);
+        };
+        profiler.addFrameCallback(cb);
+        for (let f = 0; f < frames; f += turn) {
+          for (let j = 0; j < configs.length; j++) {
+            const c = (f / turn) % 2 ? configs.length - 1 - j : j;
+            for (const [k, v] of configs[c].uniforms) if (k != 'adaptive') b.setU(k, v);
+            current = -1;
+            await b.wait(100);
+            current = c; skip = 0;
+            const start = out[c].length;
+            while (out[c].length < start + turn) await b.wait(10);
+          }
+        }
+        profiler.removeFrameCallback(cb);
+        if (!diff) return { out };
+        //--diffTaa: with TAA and the stochastic levels, over 60 frames: the noise of the levels differs from frame to frame
+        b.draw.taa.enabled.setValue(diffTaa);
+        b.vl.stochasticLevels.setValue(diffTaa);
+        b.draw.dayCycle.enabled.setValue(false);
+        await b.wait(3000);
+        await b.run(1);
+        const images = {};
+        for (const mode of ['full', 'sunVisibility']) {
+          b.mode(mode);
+          images[mode] = [];
+          for (const config of configs) {
+            for (const [k, v] of config.uniforms) if (k != 'adaptive') b.setU(k, v);
+            await b.run(diffTaa ? 60 : 2);
+            images[mode].push(b.toB64(await b.runGrab(1, view.crop)));
+          }
+        }
+        return { out, images };
+      }, view, configs, frames, still, diff, diffTaa);
+      const images = r.images;
+      r = r.out;
+      await page.close();
+      const median = a => { const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; };
+      console.log(`${viewName}${still ? ' still' : ''}${errs.length ? '  ERRORS ' + errs.join(' | ') : ''}`);
+      const base = median(r[0]);
+      configs.forEach((config, i) => {
+        const m = median(r[i]);
+        console.log(`  ${config.label.padEnd(36)} resolve ${m.toFixed(3)} ms (mean ${mean(r[i]).toFixed(3)}, ${r[i].length} frames) x${(m / base).toFixed(3)}`);
+      });
+      if (images) {
+        for (const mode in images) {
+          const imgs = images[mode].map(fromB64);
+          configs.forEach((config, i) => console.log(`  ${mode.padEnd(14)} ${config.label.padEnd(36)} against the first: ${fmtErr(compare(imgs[i], imgs[0]))}, mean ${mean(imgs[i]).toFixed(1)}`));
+        }
+      }
+    }
+  }
+
   if (command == 'cost') {
     for (const viewName of viewNames) {
       const view = VIEWS[viewName];
       const { page, errs } = await open();
       const r = await page.evaluate(async (view, configs, runs) => {
         const b = window.__bench;
-        b.mode('virtualLightmap');
+        b.mode('full');
         b.draw.taa.enabled.setValue(true);
         b.look(view);
         b.go();
@@ -375,6 +458,8 @@ try {
           for (let j = 0; j < configs.length; j++) {
             const c = run % 2 ? configs.length - 1 - j : j;
             await b.apply(configs[c].uniforms);
+            //apply runs its frames and pauses
+            b.go();
             b.vl.resetLighting();
             await b.wait(3000);
             const sums = {};

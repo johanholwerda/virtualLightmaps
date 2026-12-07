@@ -1,6 +1,5 @@
 override WORK_GROUP_SIZE_X: u32;
 override WORK_GROUP_SIZE_Y: u32;
-override CELL_SIZE: u32;
 //the threads of a workgroup of trace_main
 override TRACE_GROUP_SIZE: u32;
 //true: a new tile takes the place of the first unused tile of its probe sequence instead of the one that was unused the
@@ -126,6 +125,12 @@ struct Uniforms {
 	//level, see trace_main
 	adaptiveNear : f32,
 	adaptiveNearRays : u32,
+	//screen pixels along a side of the cells, see getCellSize in VirtualLightmap.ts
+	cellSize : u32,
+	//texels along the side of the lightmap, which is square
+	lightmapSize : u32,
+	//the tiles the lightmap has room for: the slots of tileBuffer
+	tileCount : u32,
 }
 
 const DRAG_STROKE_COUNT = 4u;
@@ -208,8 +213,9 @@ cleared then, so a feed tile, which never writes it, has none: VIEW_LIGHTMAP of 
 //4 and 5: the cells that won the bid of their indirect texel, of the even and of the odd frames. So of this frame and
 //of the previous one, which select_main uses to stay within traceCellsMax.
 //6: the tile slots in use, for the log. Here as the shader is at the limit of storage buffers.
-//7 the count of the cells of visibility_main, 8 to 10 its workgroups
-@group(0) @binding(13) var<storage, read_write> traceArgs : array<atomic<u32>, 12>;
+//7 the count of the cells of visibility_main, 8 to 10 its workgroups.
+//12 to 15: the cells of the screen by what they did, for the debug panel (rayGraph), see stats_main
+@group(0) @binding(13) var<storage, read_write> traceArgs : array<atomic<u32>, 16>;
 
 //the frames the light changed in since a tile was last used, in lastUsed: a tile only gets samples while it is in view,
 //so this is how far its lighting is behind. 0 when the light never changed, so then nothing here does anything
@@ -322,7 +328,7 @@ fn findOrInsert(surface: u32, level: u32, tile: vec2<u32>, stamp: u32) -> u32 {
 		if(existing == 0u){
 			break;
 		}
-		index = (index + 1u) % TILE_COUNT;
+		index = getNextSlot(index);
 	}
 
 	//no key, and no empty slot near: only now the ages are worth reading, so the hit path doesn't load tileTimeBuffer.
@@ -352,7 +358,7 @@ fn findOrInsert(surface: u32, level: u32, tile: vec2<u32>, stamp: u32) -> u32 {
 					evictKey = existing;
 				}
 			}
-			scanIndex = (scanIndex + 1u) % TILE_COUNT;
+			scanIndex = getNextSlot(scanIndex);
 		}
 	}
 
@@ -395,7 +401,7 @@ fn findOrInsert(surface: u32, level: u32, tile: vec2<u32>, stamp: u32) -> u32 {
 			return index;
 		}
 		if(cmp.old_value != 0u){
-			index = (index + 1u) % TILE_COUNT;
+			index = getNextSlot(index);
 		}
 	}
 	return TILE_NONE;
@@ -413,7 +419,7 @@ fn find(surface: u32, level: u32, tile: vec2<u32>) -> u32 {
 		if(existing == 0u){
 			return TILE_NONE;
 		}
-		index = (index + 1u) % TILE_COUNT;
+		index = getNextSlot(index);
 	}
 	return TILE_NONE;
 }
@@ -451,7 +457,7 @@ fn getTexelRate(point: CellPoint, levelOffset: i32) -> f32 {
 	//the screen pixels the texel covers: less along the view direction at an angle
 	let texelPixels = getTexelSize(level) * uniforms.pixelScale / (uniforms.pixelSize * d);
 	let area = texelPixels * texelPixels * abs(dot(point.n, toCamera)) / d;
-	return min(area / f32(CELL_SIZE * CELL_SIZE), 1.);
+	return min(area / f32(uniforms.cellSize * uniforms.cellSize), 1.);
 }
 
 /*
@@ -1132,7 +1138,7 @@ fn getCellPoint(cellID: vec2<u32>) -> CellPoint {
 	//not the first 2 numbers of the hash, which were the white noise of the paths when the cell was their seed
 	let rand = hash34uf(vec3<u32>(cellID, u32(uniforms.frame))).zw;
 	//random pixel in the cell, the same one in every pass of the frame
-	return getPixelPoint(cellID * CELL_SIZE + vec2<u32>(rand * f32(CELL_SIZE)));
+	return getPixelPoint(cellID * uniforms.cellSize + vec2<u32>(rand * f32(uniforms.cellSize)));
 }
 
 //the surface point of the pixel at coord, see CellPoint
@@ -1847,7 +1853,7 @@ fn unpackTraceTexel(v: u32) -> TraceTexel {
 
 //the cells of the dispatch of claim_main along x and y, see VirtualLightmap.update
 fn getCellCount() -> vec2<u32> {
-	let groupSize = vec2(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y) * CELL_SIZE;
+	let groupSize = vec2(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y) * uniforms.cellSize;
 	return (vec2<u32>(uniforms.resolution) + groupSize - 1u) / groupSize * vec2(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y);
 }
 
@@ -2024,7 +2030,7 @@ fn stampFine(index: u32) {
 }
 
 //the bit of the visibility texel of a cell in traceCells that it is its fine texel, see getFinestTexel. Above the texel
-//indices, which are less than 2^26 at a LIGHTMAP_SIZE of 8192
+//indices, which are less than 2^26 at a lightmapSize of 8192
 const VISIBILITY_FINE = 0x80000000u;
 
 /*
@@ -2351,10 +2357,10 @@ struct LaneTexels {
 
 //the pixel of lane of the lanes of a cell, see LaneTexels
 fn getLanePixel(cellID: vec2<u32>, lane: u32, lanes: u32) -> vec2<u32> {
-	let pixels = CELL_SIZE * CELL_SIZE;
+	let pixels = uniforms.cellSize * uniforms.cellSize;
 	let start = tileHash(cellID.x ^ tileHash(cellID.y ^ tileHash(u32(uniforms.frame) ^ 0x6A09E667u))) % pixels;
 	let k = (start + lane * pixels / lanes) % pixels;
-	return cellID * CELL_SIZE + vec2(k % CELL_SIZE, k / CELL_SIZE);
+	return cellID * uniforms.cellSize + vec2(k % uniforms.cellSize, k / uniforms.cellSize);
 }
 
 //the texels of the lane sample of a lane of a refined cell, valid false when it has none. Sets the cell texels of
@@ -2397,7 +2403,7 @@ up by 1 per traceLanes / fineLaneRays lane samples only, so the same rays came a
 with more lanes than pixels share a pixel by dup, and take the numbers in between
  */
 fn getLaneDirection(t: LaneTexels, lane: u32, lanes: u32, i: u32) -> vec3<f32> {
-	let pixels = CELL_SIZE * CELL_SIZE;
+	let pixels = uniforms.cellSize * uniforms.cellSize;
 	let dup = (lanes + pixels - 1u) / pixels;
 	let index = (u32(uniforms.frame) * dup + lane % dup) * uniforms.fineLaneRays + i;
 	var r = hash32uf(vec3<u32>(t.point.coord, ~index ^ 0x5BD1E995u));
@@ -2490,7 +2496,7 @@ fn trace_main(
 	pathNearDistance = 0.;
 	pathNearHits = 0u;
 	if(hasCell){
-		let cellID = point.coord / CELL_SIZE;
+		let cellID = point.coord / uniforms.cellSize;
 		visibilityBid = getVisibilityBid(cellID);
 		//a refined cell traces its visibility in visibility_main, see select_main
 		if(visibilityBid.refined){
@@ -2582,7 +2588,7 @@ fn visibility_main(
 	var cellCountMax: CountMax;
 	var visibilityBid = VisibilityBid(TILE_NONE, false);
 	if(hasCell){
-		visibilityBid = getVisibilityBid(point.coord / CELL_SIZE);
+		visibilityBid = getVisibilityBid(point.coord / uniforms.cellSize);
 		cellCountMax = getCountMax(point, visibilityBid.refined, 0u);
 		sampleNumber = getVisibilitySampleNumber(visibilityBid.texel, getBidDirect(cellCountMax, visibilityBid.refined));
 	}
@@ -2590,7 +2596,7 @@ fn visibility_main(
 	var laneTexels: LaneTexels;
 	laneTexels.valid = false;
 	if(hasCell && visibilityBid.refined && uniforms.fineLaneRays > 0u){
-		laneTexels = getLaneTexels(point.coord / CELL_SIZE, lane, lanes);
+		laneTexels = getLaneTexels(point.coord / uniforms.cellSize, lane, lanes);
 	}
 	//the sun ray of the cell (as getSeededSunVisibility) and then those of the lane sample, in 1 loop: 1 call site of the
 	//shadow rays, see sampleRay in pathTrace.wgsl
@@ -2650,7 +2656,7 @@ The visibility goes back to refreshVisibilityCount samples
  */
 @compute @workgroup_size(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y, 1)
 fn refresh_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
-	let side = LIGHTMAP_SIZE;
+	let side = uniforms.lightmapSize;
 	if(GlobalInvocationID.x >= side || GlobalInvocationID.y >= side){
 		return;
 	}
@@ -2670,3 +2676,54 @@ fn refresh_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 	}
 	capVisibility(index, max(uniforms.refreshVisibilityCount, 1.));
 }
+
+#ifdef LIGHTMAP_STATS
+/*
+The debug panel of the lightmap (its rayGraph param, see debug/LightmapDebugPanel.ts): what each cell of the screen did
+this frame, counted by a pass of its own after the trace passes. Only the shader of that pass has LIGHTMAP_STATS, the
+other passes compile without this kernel, and the pass only runs while the panel is on. Every cell of the screen is 1 of:
+0 sky: no surface at its pixel this frame (also a pixel past the edge of the screen, in the last row or column)
+1 no room: the lightmap had no slot for the tile of its texel (findOrInsert found none free), so it bid on nothing
+2 resolved: its indirect texel holds accumulationMax paths, so it didn't bid on it (it can still bid on its
+  visibility). With ADAPTIVE_LIGHTMAP also a cell whose texels were filled from a coarser level instead
+3 bid: it bid on its indirect texel. traceArgs has the ones that won (4 + parity) and that traced (3, up to traceCellsMax)
+The texel claim_main bid on is still in the CELL_INDIRECT_TEXEL slot of the cell: select_main and the trace passes only
+read it. Summed per workgroup, then 1 atomic per kind into traceArgs[12 + kind], which VirtualLightmap clears before
+ */
+const CELL_STATS_START = 12u;
+var<workgroup> groupCellStats: array<atomic<u32>, 4>;
+
+@compute @workgroup_size(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y, 1)
+fn stats_main(
+	@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>,
+	@builtin(local_invocation_index) localIndex : u32
+) {
+	if(localIndex < 4u){
+		atomicStore(&groupCellStats[localIndex], 0u);
+	}
+	workgroupBarrier();
+	let cellID = GlobalInvocationID.xy;
+	let screenCells = (vec2<u32>(uniforms.resolution) + uniforms.cellSize - 1u) / uniforms.cellSize;
+	if(all(cellID < screenCells)){
+		var kind = 3u;
+		if(traceCells[getCellSlot(CELL_INDIRECT_TEXEL, cellID)] == TILE_NONE){
+			//the pixel claim_main took (the same hash of the cell and the frame)
+			let point = getCellPoint(cellID);
+			kind = 0u;
+			if(point.valid){
+				//the texel of the cell as claim_main found it, only looked up here
+				let indices = getCellTexels(point, false, 1u);
+				kind = select(2u, 1u, indices[0] == TILE_NONE);
+			}
+		}
+		atomicAdd(&groupCellStats[kind], 1u);
+	}
+	workgroupBarrier();
+	if(localIndex < 4u){
+		let count = atomicLoad(&groupCellStats[localIndex]);
+		if(count > 0u){
+			atomicAdd(&traceArgs[CELL_STATS_START + localIndex], count);
+		}
+	}
+}
+#endif

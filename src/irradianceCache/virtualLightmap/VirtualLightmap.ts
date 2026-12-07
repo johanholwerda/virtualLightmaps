@@ -23,6 +23,7 @@ import ParamSelect from "webGPU-framework/utils/params/ParamSelect";
 import Vector3 from "webGPU-framework/renderer/math/Vector3";
 import Vector4 from "webGPU-framework/renderer/math/Vector4";
 import r2 from 'webGPU-framework/shaders/r2.wgsl?raw';
+import LightmapDebugPanel from "../debug/LightmapDebugPanel";
 
 //the lightmap sizes of the dropdown, see sizeParam
 const SIZE_OPTIONS = [1024, 1536, 2048, 3072, 4096, 6144];
@@ -136,6 +137,9 @@ export default class VirtualLightmap {
   public updateShader: ComputeShader;
   private visibilityShader: ComputeShader;
   private refreshShader: ComputeShader;
+  //the stats pass of the debug panel (rayGraph), see stats_main in updateVirtualLightmap.wgsl. Made here with the others,
+  //so it gets every uniform, constant and buffer they get. Its pipeline is only made when the panel is first on
+  private statsShader: ComputeShader;
   //all the update passes: they share the uniforms of the path tracer, see IrradianceCacheDraw
   public readonly updateShaders: ComputeShader[];
   private resolveMaterial: VertexFragmentShader;
@@ -155,8 +159,9 @@ export default class VirtualLightmap {
   //the words per cell traceCellsBuffer was made with
   private traceCellsWords = 0;
   //the workgroups of the trace pass and the cell count, written by the select pass. Then the cells that wanted to trace,
-  //of the even and of the odd frames, the tile slots in use, and the cell count and the workgroups of the visibility
-  //pass: see traceArgs in updateVirtualLightmap.wgsl. An evicted tile is replaced, so only the inserts in empty slots count
+  //of the even and of the odd frames, the tile slots in use, the cell count and the workgroups of the visibility pass,
+  //and the cells of the screen by what they did for the debug panel: see traceArgs in updateVirtualLightmap.wgsl. An
+  //evicted tile is replaced, so only the inserts in empty slots count
   private traceArgsBuffer: GPUBuffer;
   //a copy of the workgroups of traceArgsBuffer, of the trace pass and at byte 16 of the visibility pass: a buffer can't
   //be the indirect buffer and storage of the same dispatch
@@ -164,8 +169,11 @@ export default class VirtualLightmap {
   //the workgroups of the visibility pass in traceArgsBuffer and in traceIndirectBuffer, in bytes
   private readonly visibilityArgsOffset = 32;
   private readonly visibilityIndirectOffset = 16;
-  //the texels along a side of the lightmap, the LIGHTMAP_SIZE constant of the shaders. Set by sizeParam, which recreates
-  //the buffers and resets the lightmap, see createLightmapBuffers
+  //the texels along a side of the lightmap, the lightmapSize uniform of the shaders. Set by sizeParam, which recreates
+  //the buffers and resets the lightmap, see createLightmapBuffers. A uniform and not an override constant, like
+  //tileCount and cellSize: a quality switch changes them, and as constants every update pass and the resolve were
+  //compiled again then, which stalled about 17 s per level not used before (Sponza, 1080p). As uniforms they cost
+  //no GPU time that shows (appBench timing)
   public size = 4096;
   private readonly tileSize = 8;
   public tileCount = 0;
@@ -175,7 +183,7 @@ export default class VirtualLightmap {
   //referenceHeight: the cells follow the resolution like the texels do, so a 4K screen has the cells (and the paths per
   //frame) of a 1080p one, see getCellSize
   private referenceCellSize!: ParamInt;
-  //the CELL_SIZE of the shaders, in pixels of the screen as it is
+  //the cellSize uniform of the update shaders, in pixels of the screen as it is
   private cellSize = 4;
   //the EVICT_FIRST of the shaders, see evictFirstParam
   private evictFirst = false;
@@ -245,6 +253,14 @@ export default class VirtualLightmap {
   private refineLevels!: ParamInt;
   private fineLaneRays!: ParamInt;
   private texelsPerPixelMax!: ParamFloat;
+  //the debug panel over the screen (its graphs of the paths and the cells per frame, and its text), see drawRayGraph.
+  //Made when the param is first on
+  private rayGraph!: ParamBool;
+  private debugPanel: LightmapDebugPanel | null = null;
+  //the cells of the screen of the last update, for the top of the graph
+  private screenCells = 0;
+  //the frame the lightmap last updated in, for the debug panel
+  private updatedFrame = -1;
 
   public constructor(renderer: Renderer) {
     this.renderer = renderer;
@@ -255,12 +271,12 @@ export default class VirtualLightmap {
     this.updateShader = new ComputeShader(this.renderer, 'updateVirtualLightmap', updateVirtualLightmap, {includes, kernel: 'trace_main'});
     this.visibilityShader = new ComputeShader(this.renderer, 'visibilityVirtualLightmap', updateVirtualLightmap, {includes, kernel: 'visibility_main'});
     this.refreshShader = new ComputeShader(this.renderer, 'refreshVirtualLightmap', updateVirtualLightmap, {includes, kernel: 'refresh_main'});
-    this.updateShaders = [this.claimShader, this.selectShader, this.updateShader, this.visibilityShader, this.refreshShader];
+    this.statsShader = new ComputeShader(this.renderer, 'statsVirtualLightmap', updateVirtualLightmap, {includes, kernel: 'stats_main', defines: {LIGHTMAP_STATS: true}});
+    this.updateShaders = [this.claimShader, this.selectShader, this.updateShader, this.visibilityShader, this.refreshShader, this.statsShader];
     this.updateShaders.forEach(s => {
       s.setConstant('WORK_GROUP_SIZE_X', this.workGroupSizeX);
       s.setConstant('WORK_GROUP_SIZE_Y', this.workGroupSizeY);
       s.setConstant('TRACE_GROUP_SIZE', this.workGroupSizeX * this.workGroupSizeY);
-      s.setConstant('CELL_SIZE', this.cellSize);
     });
     //the model of a ray hit, for getCachedLighting. See rayTraceScene.wgsl
     this.updateShader.setConstant('TRACK_HIT_MODEL', true);
@@ -274,14 +290,12 @@ export default class VirtualLightmap {
     });
     this.createLightmapBuffers();
 
-    this.traceArgsBuffer = this.renderer.createBuffer(48, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+    this.traceArgsBuffer = this.renderer.createBuffer(64, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     this.traceIndirectBuffer = this.renderer.createBuffer(32, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST);
     this.updateShaders.forEach(s => s.setBuffer('traceArgs', this.traceArgsBuffer));
-    //read by the resolve for showTraceSamplesMax, on the gpu: no readback that waits for the frame
-    this.resolveMaterial.setBuffer('traceArgs', this.traceArgsBuffer);
   }
 
-  //the buffers of the texels and the tiles, for the current size, and the constants that follow it. Replaces the ones
+  //the buffers of the texels and the tiles, for the current size, and the uniforms that follow it. Replaces the ones
   //of a previous size, so the lightmap starts over
   private createLightmapBuffers() {
     this.tileBuffer?.destroy();
@@ -302,8 +316,8 @@ export default class VirtualLightmap {
     this.claimBuffer = this.renderer.createBuffer(this.size * this.size * 8, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
 
     [...this.updateShaders, this.resolveMaterial].forEach(s => {
-      s.setConstant('LIGHTMAP_SIZE', this.size);
-      s.setConstant('TILE_COUNT', this.tileCount);
+      s.setFloat('lightmapSize', this.size);
+      s.setFloat('tileCount', this.tileCount);
       s.setBuffer('tileBuffer', this.tileBuffer);
       s.setBuffer('lightingBuffer', this.lightingBuffer);
       s.setBuffer('texelExtraBuffer', this.texelExtraBuffer);
@@ -396,8 +410,7 @@ export default class VirtualLightmap {
     const params2 = { materials: this.updateShaders };
     this.sampleCount = pgUpdate.addParamInt('sampleCount', QUALITY_SETTINGS[QUALITY_DEFAULT].sampleCount, 8, 64, { ...params2, step:8 });
     //screen pixels along a side of a cell, at a screen height of referenceHeight: see getCellSize. Lower is more cells,
-    //so more texels get their sampleCount paths per frame: half the size is up to 4 times the paths. A change compiles
-    //the update shaders again, as it is a constant there
+    //so more texels get their sampleCount paths per frame: half the size is up to 4 times the paths
     this.referenceCellSize = pgUpdate.addParamFloat('referenceCellSize', QUALITY_SETTINGS[QUALITY_DEFAULT].referenceCellSize, 1, 16);
     //the most paths traced per frame, times 1000: the cells that trace times sampleCount. The cells over it wait for a
     //next frame, so a view of new texels (the camera turns fast) takes more frames to fill in instead of a long frame.
@@ -405,10 +418,10 @@ export default class VirtualLightmap {
     //resolution (see getCellSize), so from 2074 at a sampleCount of 16 nothing is limited. See select_main in
     //updateVirtualLightmap.wgsl
     this.traceSamplesMax = pgUpdate.addParamInt('traceSamplesMax', QUALITY_SETTINGS[QUALITY_DEFAULT].traceSamplesMax, 64, 8192, { step:64 });
-    //a square in the top left corner: the cells that want to trace this frame as a part of what traceSamplesMax allows,
-    //black at 0 to white at 1, red when over it (cells are left out). Every frame, see getTraceLoadColor in
-    //resolveVirtualLightmap.wgsl. The tiles log has the same number, but only every 30 frames
-    pgUpdate.addParamBool('showTraceSamplesMax', false, { materials: [this.resolveMaterial] });
+    //the debug panel in the bottom left: the paths (asked for, traced, and traceSamplesMax) and what the cells of the
+    //screen did per frame as graphs, and the means of those as text. Every frame, on the GPU without a readback, see
+    //drawRayGraph. Turning it on or off doesn't restart the lightmap
+    this.rayGraph = pgUpdate.addParamBool('rayGraph', false);
     //paths the running average of a texel holds, so a higher sampleCount gets there in fewer frames. Lower reacts faster to
     //changes, higher is less noisy. A texel that holds them gets no more paths while the light doesn't change, it is resolved.
     //At most 2048: the count is an f16, which has no gaps between its integers up to there.
@@ -508,7 +521,7 @@ export default class VirtualLightmap {
     //getPriorEnd in resolveVirtualLightmap.wgsl
     pgResolve.addParamFloat('ancestorWeight', 64, 0, 512, pgResolveParams);
     //a pixel reads 1 of the 2 levels around its level, picked by noise, instead of blending both: the TAA pass averages
-    //it to the same blend, so only when that pass runs (see draw). About 1.5 times faster, see getLightingStochastic in
+    //it to the same blend, so only when that pass runs (see draw). About 1.5 times faster, see getChannelsStochastic in
     //resolveVirtualLightmap.wgsl
     this.stochasticLevels = pgResolve.addParamBool('stochasticLevels', true);
     //ancestorWeight for the visibility of the sun, in samples (of traceLanes sun rays)
@@ -578,11 +591,7 @@ export default class VirtualLightmap {
       this.evictFirst = this.evictFirstParam.value;
       this.updateShaders.forEach(s => s.setConstant('EVICT_FIRST', this.evictFirst));
     }
-    const cellSize = this.getCellSize(gBuffer);
-    if(cellSize != this.cellSize){
-      this.cellSize = cellSize;
-      this.updateShaders.forEach(s => s.setConstant('CELL_SIZE', cellSize));
-    }
+    this.cellSize = this.getCellSize(gBuffer);
     const countX = Math.ceil(gBuffer.width / (this.workGroupSizeX * this.cellSize));
     const countY = Math.ceil(gBuffer.height / (this.workGroupSizeY * this.cellSize));
     const cellCount = countX * this.workGroupSizeX * countY * this.workGroupSizeY;
@@ -610,6 +619,7 @@ export default class VirtualLightmap {
     const traceCellsMax = Math.max(1, Math.floor(this.traceSamplesMax.value * 1000 / this.sampleCount.value));
     this.updateShaders.forEach(s => {
       s.setFloat('traceCellsMax', traceCellsMax);
+      s.setFloat('cellSize', this.cellSize);
       s.setFloat('evictFrames', evictFrames);
       s.setFloat('lightChangeStart', this.lightChangeStart);
       s.setFloat('lightChangeEnd', this.lightChangeEnd);
@@ -628,7 +638,6 @@ export default class VirtualLightmap {
       s.setTexture('modelTexture', gBuffer.views[2]);
       s.setTexture('shadingNormalTexture', gBuffer.views[3]);
     });
-    this.resolveMaterial.setFloat('traceCellsMax', traceCellsMax);
 
     if(sunChanging){
       this.refreshFrames = 0;
@@ -656,6 +665,9 @@ export default class VirtualLightmap {
     this.renderer.copyBufferToBuffer(this.traceArgsBuffer, this.traceIndirectBuffer, this.visibilityArgsOffset, this.visibilityIndirectOffset, 16);
     this.renderer.dispatchComputeIndirect(this.updateShader, this.traceIndirectBuffer);
     this.renderer.dispatchComputeIndirect(this.visibilityShader, this.traceIndirectBuffer, this.visibilityIndirectOffset);
+    this.screenCells = Math.ceil(gBuffer.width / this.cellSize) * Math.ceil(gBuffer.height / this.cellSize);
+    this.updatedFrame = frame;
+    if(this.rayGraph.value) this.recordDebugPanel(countX, countY, wantedIndex, traceCellsMax);
 
     //the used slots of the lightmap
     if(this.renderer.time.frameNumber % 30 == 0 && !this.tileCountReading){
@@ -671,6 +683,42 @@ export default class VirtualLightmap {
         this.tileCountReading = false;
       });
     }
+  }
+
+  /*
+  the debug panel (rayGraph) after the trace passes: the stats pass counts what the cells of the screen did into
+  traceArgs[12..15] (stats_main of updateVirtualLightmap.wgsl), and the panel records that and the rest of traceArgs.
+  All of it on the GPU, see LightmapDebugPanel
+   */
+  private recordDebugPanel(countX:number, countY:number, wantedIndex:number, traceCellsMax:number) {
+    this.renderer.clearBuffer(this.traceArgsBuffer, 48, 16);
+    this.renderer.dispatchCompute(this.statsShader, countX, countY, 1);
+    this.getDebugPanel().record(wantedIndex, this.sampleCount.value, traceCellsMax, this.tileCount);
+  }
+
+  private getDebugPanel() {
+    this.debugPanel ??= new LightmapDebugPanel(this.renderer, this.traceArgsBuffer);
+    return this.debugPanel;
+  }
+
+  /**
+   * The debug panel (the rayGraph param) over destination, after everything else of the frame, see LightmapDebugPanel:
+   * graphs of the last 512 frames, the paths (from 0 to all the cells of the screen times sampleCount, and a red line at
+   * traceSamplesMax when it is lower) and what the cells of the screen did, and text. Only in the draw modes of the
+   * lightmap: a frame without it starts the graphs over.
+   */
+  public drawRayGraph(destination:RenderTexture | null = null) {
+    if(!this.rayGraph.value || this.screenCells == 0) return;
+    this.getDebugPanel().draw({
+      size: this.size,
+      tileSlots: this.tileCount,
+      updating: this.updatedFrame == this.renderer.time.frameNumber,
+      lightChanging: this.scene.lightChanging,
+      sampleCount: this.sampleCount.value,
+      traceSamplesMaxK: this.traceSamplesMax.value,
+      accumulationMax: this.accumulationMax.value,
+      cellSize: this.cellSize,
+    }, this.screenCells * this.sampleCount.value, this.traceSamplesMax.value * 1000, destination);
   }
 
   //temporal: a TAA pass follows, which averages the noise of stochasticLevels. view: what is drawn, see VirtualLightmapView
