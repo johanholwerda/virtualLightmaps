@@ -68,6 +68,9 @@ resolve about 1.12 times slower while they were off, the debug views about 1.04 
 override DEBUG_VIEWS: bool = false;
 //pixelShadowRays is on, see getPixelShadow
 override PIXEL_SHADOW_RAYS: bool = false;
+//the pixels blend the lookups of the half resolution pass instead of their own, see getHalfResLighting. Only for the
+//views that the lookup of the pixel is all they need of the texels, see VirtualLightmap.draw
+override HALF_RES: bool = false;
 
 //the values of uniforms.view, see VirtualLightmapView in VirtualLightmap.ts
 //the scene lit by the indirect light and the sun
@@ -127,6 +130,10 @@ struct VertexOutput {
 //the normal with the normal maps, that getRelighting lights the pixel with. See includes/gBuffer.wgsl
 @group(0) @binding(8) var shadingNormalTexture: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read> bvhBuffer : array<BVHNode>;
+#ifndef HALF_RES_LOOKUP
+//the samples of the half resolution pass, see getHalfResLighting. The pass itself renders into it
+@group(0) @binding(11) var halfResTexture: texture_2d<u32>;
+#endif
 
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
@@ -490,6 +497,171 @@ fn getVisibilityLevel(levelF: f32) -> f32 {
 	return max(getIndirectLevel(levelF) - getRefineShift(), 0.);
 }
 
+/*
+the lighting of the texels at a pixel, which fs_main shades it with: the indirect light (rgb, and its count in w: 0
+without lighting), its gradient (times the luminance, see Lighting) and the visibility of the sun (rgb, and its samples
+in w, 0 without)
+ */
+struct PixelLighting {
+	indirect : vec4<f32>,
+	gradient : vec3<f32>,
+	visibility : vec4<f32>,
+}
+
+//the lookup of the texels at the surface point of a pixel at levelF. The indirect light at the level of the texels of
+//the pixel (see getIndirectLevel), the visibility of the sun at finer ones where it varies (see getVisibilityLevel),
+//else at that level too. The same noise, so the stochastic levels of both pick the finer or the coarser one together.
+//Both kinds at the level of the texels in 1 lookup, see Channels
+fn lookupPixelLighting(surface: Surface, levelF: f32, noise: f32) -> PixelLighting {
+	let indirectLevel = getIndirectLevel(levelF);
+	let visibilityLevel = getVisibilityLevel(levelF);
+	let channels = getLevelChannels(surface, indirectLevel, noise, true);
+	var visibility = channels.visibility.lighting;
+	//the fine texels, where there are (see hasFineTiles) and they have samples
+	if(visibilityLevel < indirectLevel && hasFineTiles(surface, u32(indirectLevel))){
+		let fine = getLevelChannels(surface, visibilityLevel, noise, false).visibility.lighting;
+		if(fine.w > 0.){
+			visibility = fine;
+		}
+	}
+	return PixelLighting(channels.indirect.lighting, channels.indirect.gradient, visibility);
+}
+
+/*
+the half resolution resolve (HALF_RES, VirtualLightmap's halfRes param, on at the medium and low quality), as
+LightmapResolveHalfRes of raytracedMap: the half resolution pass (HALF_RES_LOOKUP) does lookupPixelLighting for the top
+left pixel of each 2 x 2 block, a quarter of the pixels, into halfResTexture. The lookups are most of the cost of the
+resolve: chains of reads (the probes of the hash table, then the texels, per level) that a pixel waits on. The pixels
+blend the samples around them that are on their surface (getHalfResLighting), and shade with their own normal, shading
+normal and albedo, so the normal maps stay sharp. The light of the texels is at half the resolution: the fine visibility
+texels are about a pixel at the high quality, so there the edges of the shadows would be softer.
+A sample, rgba32uint:
+x: the indirect light, RGB9E5
+y: its gradient over its luminance, packGradient
+z: the key of the surface point of the sample, for isHalfResMatch: its distance along the camera ray (f16) and its
+   normal (5 bits per component, see HALF_RES_NORMAL_STEPS)
+w: the visibility of the sun (9 bits per channel) and the flags below
+ */
+//the sample is of a surface, not the sky
+const HALF_RES_SURFACE = 1u << 27u;
+//it has indirect light, and visibility of the sun: the w of those in PixelLighting
+const HALF_RES_INDIRECT = 1u << 28u;
+const HALF_RES_VISIBILITY = 1u << 29u;
+//the steps of the normal in the key, per component from -1 to 1: an error of at most .03 per component, so the dot
+//product of isHalfResMatch is off by less than .06. Not normalized or octahedral: the decode of those made the resolve
+//about 1.04 times slower at 4K
+const HALF_RES_NORMAL_STEPS = 15.;
+
+//rgb of 0 to 65408 as 9 bit mantissas and a shared exponent, as the rgb9e5ufloat texture format
+fn packRGB9E5(c: vec3<f32>) -> u32 {
+	let rgb = clamp(c, vec3(0.), vec3(65408.));
+	let m = max(max(rgb.r, rgb.g), max(rgb.b, 1e-20));
+	var e = max(-16, i32(floor(log2(m)))) + 16;
+	var scale = exp2(f32(e - 24));
+	if(round(m / scale) >= 512.){
+		e += 1;
+		scale *= 2.;
+	}
+	let q = vec3<u32>(round(rgb / scale));
+	return q.r | (q.g << 9u) | (q.b << 18u) | (u32(e) << 27u);
+}
+
+fn unpackRGB9E5(v: u32) -> vec3<f32> {
+	return vec3<f32>((vec3(v) >> vec3(0u, 9u, 18u)) & vec3(511u)) * exp2(f32(v >> 27u) - 24.);
+}
+
+//the sample of the lighting l of a pixel at distance d along its camera ray, with normal n
+fn packHalfResSample(l: PixelLighting, d: f32, n: vec3<f32>) -> vec4<u32> {
+	let v = vec3<u32>(round(saturate(l.visibility.rgb) * 511.));
+	let flags = HALF_RES_SURFACE | select(0u, HALF_RES_INDIRECT, l.indirect.w > 0.) | select(0u, HALF_RES_VISIBILITY, l.visibility.w > 0.);
+	let luminance = getLuminance(l.indirect.rgb);
+	let gradient = select(vec3(0.), l.gradient / luminance, luminance > 0.);
+	let q = vec3<u32>(round(clamp(n, vec3(-1.), vec3(1.)) * HALF_RES_NORMAL_STEPS) + HALF_RES_NORMAL_STEPS);
+	let key = (pack2x16float(vec2(d, 0.)) & 0xFFFFu) | (q.x << 16u) | (q.y << 21u) | (q.z << 26u);
+	return vec4(packRGB9E5(l.indirect.rgb), packGradient(gradient), key, v.x | (v.y << 9u) | (v.z << 18u) | flags);
+}
+
+//a sample as the PixelLighting it was, the counts 1 where it had lighting
+fn unpackHalfResSample(s: vec4<u32>) -> PixelLighting {
+	let indirect = unpackRGB9E5(s.x);
+	let v = vec3<f32>((vec3(s.w) >> vec3(0u, 9u, 18u)) & vec3(511u)) / 511.;
+	return PixelLighting(vec4(indirect, select(0., 1., (s.w & HALF_RES_INDIRECT) != 0u)), unpackGradient(s.y) * getLuminance(indirect),
+		vec4(v, select(0., 1., (s.w & HALF_RES_VISIBILITY) != 0u)));
+}
+
+#ifndef HALF_RES_LOOKUP
+/*
+a sample is on the surface of the pixel at distance d along its camera ray (ray) with normal n (see getHalfResLighting):
+about the same normal, and about the distance the plane of the pixel has at the sample, a pixel away. From the key of
+the sample alone: reading the gBuffer at the pixels of the 4 samples instead (the same model, the plane through the
+position of the sample) made the resolve about 1.07 times slower at 4K, and the surface of getSurface is a mesh triangle
+and a transform per pixel. Surfaces that meet in a plane blend, the light is continuous there.
+tolerance: of the distance, see getHalfResDistanceTolerance
+ */
+const HALF_RES_NORMAL_MATCH = .9;
+//a step out of the plane of the pixel that still matches, in pixels at its distance (of referenceHeight, see pixelSize)
+const HALF_RES_PLANE_PIXELS = 2.;
+
+//the difference of the distance of a sample at most 1 pixel (diagonally) from the pixel that isHalfResMatch accepts: a
+//plane at a grazing angle changes its distance by tan of the angle per pixel, a step out of it by 1 / cos
+fn getHalfResDistanceTolerance(d: f32, ray: vec3<f32>, n: vec3<f32>) -> f32 {
+	let c = max(abs(dot(ray, n)), .05);
+	return uniforms.pixelSize * d * (HALF_RES_PLANE_PIXELS + 1.5 * sqrt(1. - c * c)) / c;
+}
+
+fn isHalfResMatch(sample: vec4<u32>, d: f32, n: vec3<f32>, tolerance: f32) -> bool {
+	let sampleDistance = unpack2x16float(sample.z & 0xFFFFu).x;
+	let sampleNormal = vec3<f32>((vec3(sample.z) >> vec3(16u, 21u, 26u)) & vec3(31u)) / HALF_RES_NORMAL_STEPS - 1.;
+	return ((sample.w & HALF_RES_SURFACE) != 0u) & (dot(sampleNormal, n) > HALF_RES_NORMAL_MATCH) & (abs(sampleDistance - d) < tolerance);
+}
+
+/*
+HALF_RES: the lighting of the pixel at coord (at distance d along its camera ray, ray, with normal n) from the samples of the half resolution pass
+around it, bilinearly: the pixel of a sample reads only that one, the others 2 or 4 at 1 pixel from them. Only the
+samples on the surface of the pixel count (isHalfResMatch), and per kind only the ones with lighting, like the texels
+of gather. When none is on its surface (a thin surface, or its corner), the samples of the other surfaces around it
+count: the lighting bleeds a pixel across the edge. As getHalfResLighting of raytracedMap: straight-line, the loads
+first and the tests and sums on all 4 at once, a loop with a branch per sample was slower there
+ */
+fn getHalfResLighting(coord: vec2<u32>, d: f32, ray: vec3<f32>, n: vec3<f32>) -> PixelLighting {
+	let last = textureDimensions(halfResTexture) - 1u;
+	let h0 = min(coord / 2u, last);
+	let odd = coord & vec2(1u);
+	let h1 = min(h0 + odd, last);
+	let f = vec2<f32>(odd) * .5;
+	let h10 = vec2(h1.x, h0.y);
+	let h01 = vec2(h0.x, h1.y);
+	let s00 = textureLoad(halfResTexture, h0, 0);
+	let s10 = textureLoad(halfResTexture, h10, 0);
+	let s01 = textureLoad(halfResTexture, h01, 0);
+	let s11 = textureLoad(halfResTexture, h1, 0);
+	let tolerance = getHalfResDistanceTolerance(d, ray, n);
+	let onSurface = vec4(isHalfResMatch(s00, d, n, tolerance), isHalfResMatch(s10, d, n, tolerance), isHalfResMatch(s01, d, n, tolerance), isHalfResMatch(s11, d, n, tolerance));
+	let bilinear = vec4((1. - f.x) * (1. - f.y), f.x * (1. - f.y), (1. - f.x) * f.y, f.x * f.y);
+	let isSurface = (vec4(s00.w, s10.w, s01.w, s11.w) & vec4(HALF_RES_SURFACE)) != vec4(0u);
+	let matched = any(onSurface & (bilinear > vec4(0.)));
+	let w = select(bilinear, vec4(0.), select(!isSurface, !onSurface, matched));
+	let l00 = unpackHalfResSample(s00);
+	let l10 = unpackHalfResSample(s10);
+	let l01 = unpackHalfResSample(s01);
+	let l11 = unpackHalfResSample(s11);
+	let wi = w * vec4(l00.indirect.w, l10.indirect.w, l01.indirect.w, l11.indirect.w);
+	let wv = w * vec4(l00.visibility.w, l10.visibility.w, l01.visibility.w, l11.visibility.w);
+	let sumI = dot(wi, vec4(1.));
+	let sumV = dot(wv, vec4(1.));
+	var r = PixelLighting(vec4(0.), vec3(0.), vec4(0.));
+	if(sumI > 0.){
+		let scale = 1. / sumI;
+		r.indirect = vec4((l00.indirect.rgb * wi.x + l10.indirect.rgb * wi.y + l01.indirect.rgb * wi.z + l11.indirect.rgb * wi.w) * scale, 1.);
+		r.gradient = (l00.gradient * wi.x + l10.gradient * wi.y + l01.gradient * wi.z + l11.gradient * wi.w) * scale;
+	}
+	if(sumV > 0.){
+		r.visibility = vec4((l00.visibility.rgb * wv.x + l10.visibility.rgb * wv.y + l01.visibility.rgb * wv.z + l11.visibility.rgb * wv.w) / sumV, 1.);
+	}
+	return r;
+}
+#endif
+
 //the visibility texel of the pixel at the level of its texels, or the finest of its fine texels that has samples: rgb
 //and the samples it holds. For VIEW_CONVERGING and VIEW_FINE_VISIBILITY. fine: it is a fine texel
 struct PixelVisibility {
@@ -681,6 +853,24 @@ fn getAdaptiveColor(c: vec3<f32>, surface: Surface, level: u32) -> vec3<f32> {
 	return c;
 }
 
+#ifdef HALF_RES_LOOKUP
+//the half resolution pass, see HALF_RES: the lookup of the top left pixel of the 2 x 2 block of the fragment
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<u32> {
+	//the half resolution rounds up, so the last block can be past the gBuffer
+	let coord = min(vec2<u32>(input.position.xy) * 2u, vec2<u32>(uniforms.resolution) - 1u);
+	if(textureLoad(albedoTexture, coord, 0).a == 0.){
+		return vec4(0u);
+	}
+	let normalDepth = loadNormalDepth(normalDepthTexture, coord);
+	let uv = (vec2<f32>(coord) + .5) / uniforms.resolution;
+	let worldPosition = depthToPosition(normalDepth.w, uv * 2. - 1.);
+	let model = unpackModelTriangle(textureLoad(modelTexture, coord, 0).x);
+	let surface = getSurface(model.x, model.y, worldPosition, normalDepth.xyz);
+	let lighting = lookupPixelLighting(surface, getLevel(worldPosition, normalDepth.xyz), getNoise(coord));
+	return packHalfResSample(lighting, normalDepth.w, normalDepth.xyz);
+}
+#else
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	let view = select(VIEW_FULL, u32(uniforms.view), DEBUG_VIEWS);
@@ -699,36 +889,30 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	let uv = (vec2<f32>(coord) + .5) / uniforms.resolution;
 	let worldPosition = depthToPosition(normalDepth.w, uv * 2. - 1.);
 	let model = unpackModelTriangle(textureLoad(modelTexture, coord, 0).x);
-	let surface = getSurface(model.x, model.y, worldPosition, normalDepth.xyz);
-
-	let levelF = getLevel(worldPosition, normalDepth.xyz);
-	if(view == VIEW_FEED_TILES){
-		return vec4(getFeedColor(surface, albedo.xyz), 1.);
-	}
-	//the indirect light at the level of the texels of the pixel (see getIndirectLevel), the visibility of the sun at
-	//finer ones where it varies (see getVisibilityLevel), else at that level too. The same noise, so the stochastic
-	//levels of both pick the finer or the coarser one together. Both kinds at the level of the texels in 1 lookup, see
-	//Channels
-	let noise = getNoise(coord);
-	let indirectLevel = getIndirectLevel(levelF);
-	let visibilityLevel = getVisibilityLevel(levelF);
-	let channels = getLevelChannels(surface, indirectLevel, noise, true);
-	let texelLighting = channels.indirect;
-	var visibility = channels.visibility.lighting;
-	//the fine texels, where there are (see hasFineTiles) and they have samples
-	if(visibilityLevel < indirectLevel && hasFineTiles(surface, u32(indirectLevel))){
-		let fine = getLevelChannels(surface, visibilityLevel, noise, false).visibility.lighting;
-		if(fine.w > 0.){
-			visibility = fine;
+	//the surface, its level and the shadow rays only without HALF_RES: the views that use them don't have it
+	var surface: Surface;
+	var levelF = 0.;
+	var traced = false;
+	var pixel: PixelLighting;
+	if(HALF_RES){
+		pixel = getHalfResLighting(coord, normalDepth.w, (worldPosition - uniforms.cameraPosition) / max(normalDepth.w, 1e-6), normalDepth.xyz);
+	}else{
+		surface = getSurface(model.x, model.y, worldPosition, normalDepth.xyz);
+		levelF = getLevel(worldPosition, normalDepth.xyz);
+		if(view == VIEW_FEED_TILES){
+			return vec4(getFeedColor(surface, albedo.xyz), 1.);
+		}
+		let noise = getNoise(coord);
+		pixel = lookupPixelLighting(surface, levelF, noise);
+		//its own shadow rays where a shadow has an edge, see getPixelShadow. Every pixel at a pixelShadowRays of 2, which
+		//the param doesn't set: a reference of the visibility for tools/bench/shadowBench.mjs
+		traced = PIXEL_SHADOW_RAYS && uniforms.pixelShadowRays > .5 && (uniforms.pixelShadowRays > 1.5 || isPixelVaried(surface, u32(getIndirectLevel(levelF))));
+		if(traced){
+			pixel.visibility = vec4(getPixelShadow(worldPosition, normalDepth.xyz, coord, noise), max(pixel.visibility.w, 1.));
 		}
 	}
-	//its own shadow rays where a shadow has an edge, see getPixelShadow. Every pixel at a pixelShadowRays of 2, which
-	//the param doesn't set: a reference of the visibility for tools/bench/shadowBench.mjs
-	let traced = PIXEL_SHADOW_RAYS && uniforms.pixelShadowRays > .5 && (uniforms.pixelShadowRays > 1.5 || isPixelVaried(surface, u32(indirectLevel)));
-	if(traced){
-		visibility = vec4(getPixelShadow(worldPosition, normalDepth.xyz, coord, noise), max(visibility.w, 1.));
-	}
-	let lighting = texelLighting.lighting;
+	let lighting = pixel.indirect;
+	let visibility = pixel.visibility;
 	//the sun visibility as it is, half where it has none yet
 	if(view == VIEW_SUN_VISIBILITY){
 		return vec4(select(vec3(.5), visibility.rgb, visibility.w > 0.), 1.);
@@ -742,7 +926,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 		if(DIRECTIONAL_LIGHTMAP && view != VIEW_INDIRECT){
 			let luminance = getLuminance(indirect);
 			if(luminance > 0.){
-				indirect *= getRelighting(normalDepth.xyz, ns, texelLighting.gradient / luminance);
+				indirect *= getRelighting(normalDepth.xyz, ns, pixel.gradient / luminance);
 			}
 		}
 		//the sun with the cosine of the shading normal, so the normal maps show per pixel. Where the surface itself faces
@@ -790,7 +974,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	}
 	//without the adaptive update as VIEW_FULL
 	if(ADAPTIVE_LIGHTMAP && view == VIEW_ADAPTIVE){
-		c = getAdaptiveColor(c, surface, u32(indirectLevel));
+		c = getAdaptiveColor(c, surface, u32(getIndirectLevel(levelF)));
 	}
 	if(view == VIEW_CONVERGING){
 		//the visibility texel of the pixel, and its indirect texel
@@ -807,3 +991,4 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	}
 	return vec4(c, 1.);
 }
+#endif

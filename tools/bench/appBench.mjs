@@ -2,7 +2,7 @@
 // checked out in a git worktree under tools/bench/out for the run). Each source gets a dev server of its own.
 //
 //   npm run bench:app -- [timing|modes|shots] [--sources HEAD,work] [--runs 4] [--seconds 8] [--frames 1000]
-//     [--mode groundTruth]
+//     [--mode groundTruth] [--halfRes]
 //     [--chrome path] [--headful]
 //
 // timing (default): the GPU time per frame (Profiler) of
@@ -27,6 +27,8 @@ const runs = parseInt(option('runs', '4'));
 const seconds = parseFloat(option('seconds', '8'));
 const frames = parseInt(option('frames', '1000'));
 const shotMode = option('mode', 'groundTruth');
+//modes: with the half resolution resolve of the virtual lightmap (its halfRes param, on at the medium quality)
+const halfRes = flag('halfRes');
 
 const here = path.join(repo, 'tools/bench');
 const mainFile = path.join(here, 'appBench.main.ts').replace(/\\/g, '/');
@@ -139,9 +141,10 @@ try {
     const results = [];
     for (const s of servers) {
       const { page, errors } = await open(s.url);
-      const res = await page.evaluate(async (setup) => {
+      const res = await page.evaluate(async (setup, halfRes) => {
         eval(setup);
         const b = window.__bench;
+        if (halfRes) b.draw.virtualLightmap.halfRes.setValue(true);
         const out = [];
         for (let mode = 0; mode < b.modeNames.length; mode++) {
           b.draw.drawMode.setValue(mode);
@@ -152,7 +155,7 @@ try {
           out.push({ name: b.modeNames[mode], ms: res.frames ? res.total : NaN });
         }
         return out;
-      }, setup);
+      }, setup, halfRes);
       await page.close();
       results.push({ res, errors });
     }

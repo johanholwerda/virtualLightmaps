@@ -30,14 +30,14 @@ const SIZE_OPTIONS = [1024, 1536, 2048, 3072, 4096, 6144];
 
 //the settings of the quality dropdown, see qualityParam. Picking one sets these params, which can still be changed one
 //by one after. A lower lightmapSize needs a lower texelsPerPixel, otherwise the lightmap is continuously full
-type QualitySetting = {lightmapSize: number, texelsPerPixel: number, sampleCount: number, referenceCellSize: number, traceSamplesMax: number, accumulationMax: number};
+type QualitySetting = {lightmapSize: number, texelsPerPixel: number, sampleCount: number, referenceCellSize: number, traceSamplesMax: number, accumulationMax: number, halfRes: boolean};
 const QUALITY_NAMES = ['low', 'medium', 'high', 'max'];
 const QUALITY_SETTINGS: QualitySetting[] = [
   //halving traceSamplesMax makes it be clamped to the max almost all the time. Lowering smooths out the frame duration spikes
-  {lightmapSize: 2048, texelsPerPixel: Math.sqrt(1/64), sampleCount: 8, referenceCellSize: Math.sqrt(32 ), traceSamplesMax: 512, accumulationMax: 1024},
-  {lightmapSize: 3072, texelsPerPixel: Math.sqrt(1/32), sampleCount: 16, referenceCellSize: Math.sqrt(16), traceSamplesMax: 1024, accumulationMax: 1024},
-  {lightmapSize: 4096, texelsPerPixel: Math.sqrt(1/16), sampleCount: 24, referenceCellSize: Math.sqrt(8), traceSamplesMax: 2048, accumulationMax: 2048},
-  {lightmapSize: 6144, texelsPerPixel: Math.sqrt(1/8), sampleCount: 32, referenceCellSize: Math.sqrt(4), traceSamplesMax: 4096, accumulationMax: 2048},
+  {lightmapSize: 2048, texelsPerPixel: Math.sqrt(1/64), sampleCount: 8, referenceCellSize: Math.sqrt(32 ), traceSamplesMax: 512, accumulationMax: 1024, halfRes: true},
+  {lightmapSize: 3072, texelsPerPixel: Math.sqrt(1/32), sampleCount: 16, referenceCellSize: Math.sqrt(16), traceSamplesMax: 1024, accumulationMax: 1024, halfRes: true},
+  {lightmapSize: 4096, texelsPerPixel: Math.sqrt(1/16), sampleCount: 24, referenceCellSize: Math.sqrt(8), traceSamplesMax: 2048, accumulationMax: 2048, halfRes: false},
+  {lightmapSize: 6144, texelsPerPixel: Math.sqrt(1/8), sampleCount: 32, referenceCellSize: Math.sqrt(4), traceSamplesMax: 4096, accumulationMax: 2048, halfRes: false},
 ];
 const QUALITY_DEFAULT = QUALITY_NAMES.indexOf('high');
 
@@ -104,6 +104,11 @@ export enum VirtualLightmapView {
   BENT_NORMALS,
 }
 
+//the views that halfRes draws from the half resolution samples: the others use the surface, the level or the counts
+//of the texels of the pixel, see HALF_RES in resolveVirtualLightmap.wgsl
+const HALF_RES_VIEWS = [VirtualLightmapView.FULL, VirtualLightmapView.INDIRECT, VirtualLightmapView.DIRECT, VirtualLightmapView.LIGHTING,
+  VirtualLightmapView.SUN_VISIBILITY, VirtualLightmapView.HOLES, VirtualLightmapView.BENT_NORMALS];
+
 /*
 the diffuse lighting cached in a lightmap of a fixed size, which only holds what is (and was) in view.
 -the charts are the faces of the models: every primitive has 6, see getSurface in virtualLightmap.wgsl. The lighting is
@@ -143,6 +148,12 @@ export default class VirtualLightmap {
   //all the update passes: they share the uniforms of the path tracer, see IrradianceCacheDraw
   public readonly updateShaders: ComputeShader[];
   private resolveMaterial: VertexFragmentShader;
+  //halfRes: the lookups of the texels at a quarter of the pixels, into halfResTarget, which the resolve blends. See
+  //HALF_RES in resolveVirtualLightmap.wgsl
+  private halfResMaterial: VertexFragmentShader;
+  private halfResTarget: RenderTexture;
+  private halfRes!: ParamBool;
+  private pixelShadowRays!: ParamBool;
   //the buffers that follow the size of the lightmap, see createLightmapBuffers
   private tileBuffer!: GPUBuffer;
   private tileTimeBuffer!: GPUBuffer;
@@ -283,8 +294,12 @@ export default class VirtualLightmap {
 
     this.resolveMaterial = new VertexFragmentShader(this.renderer, 'resolveVirtualLightmap', resolveVirtualLightmap, {includes: [rayTraceScene, virtualLightmap, toneMap, normalPacking, gBufferPacking, cameraRay]});
     this.resolveMaterial.cullMode = 'none';
+    this.halfResMaterial = new VertexFragmentShader(this.renderer, 'resolveVirtualLightmapHalfRes', resolveVirtualLightmap, {includes: [rayTraceScene, virtualLightmap, toneMap, normalPacking, gBufferPacking, cameraRay], defines: {HALF_RES_LOOKUP: true}});
+    this.halfResMaterial.cullMode = 'none';
+    //half the size of the gBuffer, rounded up so the samples cover every pixel
+    this.halfResTarget = new RenderTexture(this.renderer, 1, 1, {formats: ['rgba32uint'], sizeMultiplier: .5});
 
-    [...this.updateShaders, this.resolveMaterial].forEach(s => {
+    [...this.updateShaders, ...this.resolveMaterials].forEach(s => {
       s.setConstant('TILE_SIZE', this.tileSize);
       s.setConstant('DIRECTIONAL_LIGHTMAP', this.directional);
     });
@@ -315,7 +330,7 @@ export default class VirtualLightmap {
     //2 words per texel: 128 MB at 4096, the default limit of a storage binding
     this.claimBuffer = this.renderer.createBuffer(this.size * this.size * 8, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
 
-    [...this.updateShaders, this.resolveMaterial].forEach(s => {
+    [...this.updateShaders, ...this.resolveMaterials].forEach(s => {
       s.setFloat('lightmapSize', this.size);
       s.setFloat('tileCount', this.tileCount);
       s.setBuffer('tileBuffer', this.tileBuffer);
@@ -329,6 +344,11 @@ export default class VirtualLightmap {
     this.reset = true;
   }
 
+  //the materials that read the texels: the resolve and its half resolution pass, which get the same uniforms
+  private get resolveMaterials() {
+    return [this.resolveMaterial, this.halfResMaterial];
+  }
+
   public get exposureMaterial() {
     return this.resolveMaterial;
   }
@@ -340,7 +360,7 @@ export default class VirtualLightmap {
   }
 
   public init(paramGroup:ParamGroup, scene:Scene) {
-    scene.bindSkyColor(this.resolveMaterial);
+    this.resolveMaterials.forEach(m => scene.bindSkyColor(m));
 
     //the texels, the same in the update and the resolve
     const pg = paramGroup.addGroup('virtualLightmap');
@@ -361,7 +381,7 @@ export default class VirtualLightmap {
     //the texels along a side of the lightmap. A change recreates its buffers and starts it over, see update
     //does not influence the performance a lot
 
-    const pgSharedParams = { materials: [...this.updateShaders, this.resolveMaterial] };
+    const pgSharedParams = { materials: [...this.updateShaders, ...this.resolveMaterials] };
     const pgShared = pg.addGroup('virtualLightmapShared');
     this.sizeParam = pgShared.addParamSelect('lightmapSize', SIZE_OPTIONS.indexOf(QUALITY_SETTINGS[QUALITY_DEFAULT].lightmapSize), SIZE_OPTIONS.map(String));
     //lightmap texels per screen pixel along a side, at a screen height of referenceHeight whatever the resolution. Lower takes less of the lightmap, so more of what was seen before stays in it
@@ -426,7 +446,7 @@ export default class VirtualLightmap {
     //changes, higher is less noisy. A texel that holds them gets no more paths while the light doesn't change, it is resolved.
     //At most 2048: the count is an f16, which has no gaps between its integers up to there.
     //The resolve too, for VirtualLightmapView.CONVERGING
-    const setResolveAccumulationMax = (value: number) => this.resolveMaterial.setFloat('accumulationMax', value);
+    const setResolveAccumulationMax = (value: number) => this.resolveMaterials.forEach(m => m.setFloat('accumulationMax', value));
     this.accumulationMax = pgUpdate.addParamInt('accumulationMax', QUALITY_SETTINGS[QUALITY_DEFAULT].accumulationMax, 8, 2048, { ...params2, step:8, callback: setResolveAccumulationMax });
     setResolveAccumulationMax(this.accumulationMax.value);
     this.scene = scene;
@@ -514,7 +534,7 @@ export default class VirtualLightmap {
     pgUpdate.addParamBool('dragLocal', true, params2);
     pgUpdate.collapsed = true;
 
-    const pgResolveParams = { materials: [this.resolveMaterial] };
+    const pgResolveParams = { materials: this.resolveMaterials };
     const pgResolve = pg.addGroup('virtualLightmapResolve');
     //the paths the coarser level counts as in the lighting shown, so texels with few paths show the smoother coarser lighting.
     //Less as the texels get more paths, none from 8 times this or from 3/4 of accumulationMax: see combine and
@@ -524,13 +544,18 @@ export default class VirtualLightmap {
     //it to the same blend, so only when that pass runs (see draw). About 1.5 times faster, see getChannelsStochastic in
     //resolveVirtualLightmap.wgsl
     this.stochasticLevels = pgResolve.addParamBool('stochasticLevels', true);
+    //the lookups of the texels at a quarter of the pixels, the top left one of each 2 x 2 block, which the pixels around
+    //blend where they are on the same surface: the light of the texels at half the resolution, the normal maps still per
+    //pixel. The edges of the shadows are softer where the fine visibility texels are smaller than 2 pixels. Set by the
+    //quality, on at medium and low. See HALF_RES in resolveVirtualLightmap.wgsl
+    this.halfRes = pgResolve.addParamBool('halfRes', QUALITY_SETTINGS[QUALITY_DEFAULT].halfRes);
     //ancestorWeight for the visibility of the sun, in samples (of traceLanes sun rays)
     pgResolve.addParamFloat('visibilityAncestorWeight', 4, 0, 64, pgResolveParams);
     //the pixels whose texels have an edge of a shadow (their visibility varied) trace their own shadow rays every frame,
     //instead of reading the visibility of the texels: sharp per pixel, and it follows a moving sun at once. The TAA pass
     //averages the noise of the penumbra. Costs a ray per pixel there, see getPixelShadow in resolveVirtualLightmap.wgsl
     //the PIXEL_SHADOW_RAYS constant too, so the shadow rays are only in the resolve while they are on
-    pgResolve.addParamBool('pixelShadowRays', false, { ...pgResolveParams, callback: (value) => this.resolveMaterial.setConstant('PIXEL_SHADOW_RAYS', value) });
+    this.pixelShadowRays = pgResolve.addParamBool('pixelShadowRays', false, { ...pgResolveParams, callback: (value) => this.resolveMaterial.setConstant('PIXEL_SHADOW_RAYS', value) });
     //the shadow rays per frame of such a pixel: less noise in the penumbra. At 1 the TAA pass leaves the penumbras
     //speckled; 4 is smooth, about 1.5 ms more for the resolve in Sponza at 1080p (1: .4 ms)
     pgResolve.addParamInt('pixelShadowSamples', 4, 1, 8, pgResolveParams);
@@ -538,7 +563,7 @@ export default class VirtualLightmap {
 
     //the layout of a shader has every binding of the source, so the passes that don't trace need them too
     this.updateShaders.forEach(s => scene.bindPathTrace(s));
-    scene.bind(this.resolveMaterial);
+    this.resolveMaterials.forEach(m => scene.bind(m));
   }
 
   //through the params, so the ui follows and their callbacks run. The lightmapSize takes effect in update
@@ -549,6 +574,7 @@ export default class VirtualLightmap {
     this.referenceCellSize.setValue(setting.referenceCellSize);
     this.traceSamplesMax.setValue(setting.traceSamplesMax);
     this.accumulationMax.setValue(setting.accumulationMax);
+    this.halfRes.setValue(setting.halfRes);
   }
 
   public update(gBuffer:RenderTexture, camera:Camera) {
@@ -560,13 +586,13 @@ export default class VirtualLightmap {
     }
     if(this.adaptiveParam.value != this.adaptive){
       this.adaptive = this.adaptiveParam.value;
-      [...this.updateShaders, this.resolveMaterial].forEach(s => s.setConstant('ADAPTIVE_LIGHTMAP', this.adaptive));
+      [...this.updateShaders, ...this.resolveMaterials].forEach(s => s.setConstant('ADAPTIVE_LIGHTMAP', this.adaptive));
       this.updateShaders.forEach(s => s.setConstant('NEAR_SUM_COUNT', this.adaptive ? this.workGroupSizeX * this.workGroupSizeY : 1));
       this.reset = true;
     }
     if(this.directionalParam.value != this.directional){
       this.directional = this.directionalParam.value;
-      [...this.updateShaders, this.resolveMaterial].forEach(s => s.setConstant('DIRECTIONAL_LIGHTMAP', this.directional));
+      [...this.updateShaders, ...this.resolveMaterials].forEach(s => s.setConstant('DIRECTIONAL_LIGHTMAP', this.directional));
       this.createLightmapBuffers();
     }
     if(this.reset){
@@ -727,18 +753,29 @@ export default class VirtualLightmap {
     this.resolveMaterial.setFloat('view', view);
     //the code of the debug views only in the pipeline of those, see DEBUG_VIEWS in resolveVirtualLightmap.wgsl
     this.resolveMaterial.setConstant('DEBUG_VIEWS', view != VirtualLightmapView.FULL);
-    this.resolveMaterial.setFloat('stochasticLevel', temporal && this.stochasticLevels.value ? 1 : 0);
-    this.resolveMaterial.setFloat('frame', this.renderer.time.frameNumber);
-    this.resolveMaterial.setVector3('cameraPosition', camera.worldPosition);
-    this.resolveMaterial.setMatrix('inverseView', camera.viewMatrix.inverse);
-    this.resolveMaterial.setMatrix('inverseProjection', camera.projectionMatrix.inverse);
-    this.resolveMaterial.setVector2('resolution', gBuffer.size);
-    this.resolveMaterial.setFloat('pixelSize', this.getPixelSize(camera, gBuffer));
-    this.resolveMaterial.setFloat('texelsPerPixelMax', this.getTexelsPerPixelMax(gBuffer));
-    this.resolveMaterial.setTexture('normalDepthTexture', gBuffer.views[1]);
-    this.resolveMaterial.setTexture('albedoTexture', gBuffer.views[0]);
-    this.resolveMaterial.setTexture('modelTexture', gBuffer.views[2]);
-    this.resolveMaterial.setTexture('shadingNormalTexture', gBuffer.views[3]);
+    //the views that only need the lighting of the texels at the pixel, not its surface, level or shadow rays
+    const halfRes = this.halfRes.value && !this.pixelShadowRays.value && HALF_RES_VIEWS.includes(view);
+    this.resolveMaterial.setConstant('HALF_RES', halfRes);
+    for(const m of this.resolveMaterials){
+      m.setFloat('stochasticLevel', temporal && this.stochasticLevels.value ? 1 : 0);
+      m.setFloat('frame', this.renderer.time.frameNumber);
+      m.setVector3('cameraPosition', camera.worldPosition);
+      m.setMatrix('inverseView', camera.viewMatrix.inverse);
+      m.setMatrix('inverseProjection', camera.projectionMatrix.inverse);
+      m.setVector2('resolution', gBuffer.size);
+      m.setFloat('pixelSize', this.getPixelSize(camera, gBuffer));
+      m.setFloat('texelsPerPixelMax', this.getTexelsPerPixelMax(gBuffer));
+      m.setTexture('normalDepthTexture', gBuffer.views[1]);
+      m.setTexture('albedoTexture', gBuffer.views[0]);
+      m.setTexture('modelTexture', gBuffer.views[2]);
+      m.setTexture('shadingNormalTexture', gBuffer.views[3]);
+    }
+    if(halfRes){
+      this.halfResTarget.setSize(gBuffer.width, gBuffer.height);
+      this.renderer.blit(null, this.halfResTarget, this.halfResMaterial);
+    }
+    //also without halfRes: the layout has every binding of the source. Its view is new after a resize
+    this.resolveMaterial.setTexture('halfResTexture', this.halfResTarget.views[0]);
     this.renderer.blit(null, destination, this.resolveMaterial);
   }
 
