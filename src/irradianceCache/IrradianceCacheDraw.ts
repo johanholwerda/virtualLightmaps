@@ -131,7 +131,7 @@ export default class IrradianceCacheDraw {
     const paramGroup: ParamGroup = new ParamGroup('controls');
     this.drawMode = paramGroup.addParamSelect('drawMode', DrawMode.VIRTUAL_LIGHTMAP, DRAW_MODE_NAMES);
     //one exposure for all the draw modes, the lighting is HDR
-    paramGroup.addParamFloat('exposure', 1.5, 0, 3, { materials: paramGroupMaterials });
+    paramGroup.addParamFloat('exposure', 1.5, 0, 10, { materials: paramGroupMaterials });
     this.taa.init(paramGroup);
     this.scene.init();
     const cachedPathMaterials = [
