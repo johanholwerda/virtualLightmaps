@@ -48,6 +48,9 @@ struct Uniforms {
 	refineVisibility : f32,
 	//the levels below the texels of the pixel of the finest visibility, see getVisibilityLevel
 	refineLevels : f32,
+	//the fine visibility texels per pixel of the screen at most, in texels per pixel of a screen referenceHeight high
+	//as texelsPerPixel: see getRefineShift
+	texelsPerPixelMax : f32,
 	//angular radius of the sun, for getPixelShadow
 	sunRadius : f32,
 	//1: the pixels whose texels varied trace their own shadow rays, see getPixelShadow
@@ -347,14 +350,26 @@ fn getIndirectLevel(levelF: f32) -> f32 {
 	return min(levelF + round(uniforms.indirectLevelOffset), f32(LEVEL_MAX));
 }
 
+//the levels the finest visibility texels are below the texels of a pixel: refineLevels with refineVisibility, less where
+//those would be finer than texelsPerPixelMax. As getRefineShift of updateVirtualLightmap.wgsl, which fills them
+fn getRefineShift() -> f32 {
+	if(uniforms.refineVisibility < .5){
+		return 0.;
+	}
+	let cap = round(uniforms.indirectLevelOffset) + log2(uniforms.texelsPerPixelMax / uniforms.texelsPerPixel);
+	return clamp(cap, 0., clamp(round(uniforms.refineLevels), 1., 3.));
+}
+
 /*
 the level of the visibility of a pixel at levelF: that of its texels (getIndirectLevel, the indirect light), with
-refineVisibility refineLevels below it, the texels at up to 8 times the resolution. Those are only there where the
+refineVisibility getRefineShift below it, the texels at up to 8 times the resolution. Those are only there where the
 visibility varies (see getFineTexels in updateVirtualLightmap.wgsl): where they have no samples the gather and combine
-fall back to the levels above them, and in fs_main to the level of the texels of the pixel
+fall back to the levels above them, and in fs_main to the level of the texels of the pixel. The update fills the fine
+levels down to this level rounded down (see getPointRefineLevels in updateVirtualLightmap.wgsl), so the 2 levels
+the gather blends around it
  */
 fn getVisibilityLevel(levelF: f32) -> f32 {
-	return max(getIndirectLevel(levelF) - select(0., round(uniforms.refineLevels), uniforms.refineVisibility > .5), 0.);
+	return max(getIndirectLevel(levelF) - getRefineShift(), 0.);
 }
 
 //the visibility texel of the pixel at the level of its texels, or the finest of its fine texels that has samples: rgb
@@ -366,7 +381,7 @@ struct PixelVisibility {
 
 fn getPixelVisibility(surface: Surface, levelF: f32) -> PixelVisibility {
 	let base = u32(getIndirectLevel(levelF));
-	let refineLevels = select(0u, u32(round(uniforms.refineLevels)), uniforms.refineVisibility > .5);
+	let refineLevels = base - min(u32(getVisibilityLevel(levelF)), base);
 	for(var i = refineLevels; i > 0u; i--){
 		if(base < i){
 			continue;
@@ -585,8 +600,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	if(visibility.w == 0. && visibilityLevel < indirectLevel){
 		visibility = getLevelLighting(surface, indirectLevel, noise, true).lighting;
 	}
-	//its own shadow rays where a shadow has an edge, see getPixelShadow
-	let traced = uniforms.pixelShadowRays > .5 && isPixelVaried(surface, u32(indirectLevel));
+	//its own shadow rays where a shadow has an edge, see getPixelShadow. Every pixel at a pixelShadowRays of 2, which
+	//the param doesn't set: a reference of the visibility for tools/bench/shadowBench.mjs
+	let traced = uniforms.pixelShadowRays > .5 && (uniforms.pixelShadowRays > 1.5 || isPixelVaried(surface, u32(indirectLevel)));
 	if(traced){
 		visibility = vec4(getPixelShadow(worldPosition, normalDepth.xyz, coord, noise), max(visibility.w, 1.));
 	}

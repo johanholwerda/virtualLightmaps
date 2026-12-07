@@ -40,6 +40,16 @@ const QUALITY_SETTINGS: QualitySetting[] = [
 ];
 const QUALITY_DEFAULT = QUALITY_NAMES.indexOf('high');
 
+//the options of the shadowDetail dropdown: the resolution of the sun visibility at the edges of the shadows along a side,
+//as a multiple of that of the indirect light. Index 0 is refineVisibility off, else the index is refineLevels
+const SHADOW_DETAIL_NAMES = ['off', '2x', '4x', '8x'];
+const SHADOW_DETAIL_DEFAULT = SHADOW_DETAIL_NAMES.indexOf('4x');
+//the fineLaneRays of each option. At 4x 2 rays are as good as 4 (Sponza, 1080p, high: the error of the visibility at the
+//edges against per pixel rays the same, converged and while the sun turns) for half the rays. At 8x the finest texels
+//are about a pixel, a quarter of those of 4x, so they get a quarter of the lane samples: 4 rays have a third less
+//error while the sun turns than 2. The rays cost about .1 ms per ray while the sun moves, in visibility_main
+const SHADOW_DETAIL_LANE_RAYS = [0, 2, 2, 4];
+
 //what the resolve draws: the lit scene, a part of its light or a debug view. The VIEW_ constants of
 //resolveVirtualLightmap.wgsl, picked by the draw mode, see IrradianceCacheDraw
 export enum VirtualLightmapView {
@@ -197,6 +207,11 @@ export default class VirtualLightmap {
   private tileCountLog!: ParamLog;
   private tileCountReading = false;
   private stochasticLevels!: ParamBool;
+  //set by the shadowDetail dropdown, see SHADOW_DETAIL_NAMES
+  private refineVisibility!: ParamBool;
+  private refineLevels!: ParamInt;
+  private fineLaneRays!: ParamInt;
+  private texelsPerPixelMax!: ParamFloat;
 
   public constructor(renderer: Renderer) {
     this.renderer = renderer;
@@ -287,6 +302,15 @@ export default class VirtualLightmap {
     } });
     //sets the params of a QualitySetting
     pg.addParamSelect('quality', QUALITY_DEFAULT, QUALITY_NAMES, { callback: (index) => this.applyQuality(QUALITY_SETTINGS[index]) });
+    //the resolution of the edges of the shadows of the sun, along a side, as a multiple of that of the indirect light:
+    //sets refineVisibility, refineLevels and fineLaneRays (see SHADOW_DETAIL_LANE_RAYS). At high quality 2x is texels of
+    //4 pixels, 4x of 2 and 8x of about 1, which the lane samples of the cells make converge (see fineLaneRays). The
+    //texels of a change are in other tiles, they fill in over the frames. See getFineTexels in updateVirtualLightmap.wgsl
+    pg.addParamSelect('shadowDetail', SHADOW_DETAIL_DEFAULT, SHADOW_DETAIL_NAMES, { callback: (index) => {
+      this.refineVisibility.setValue(index > 0);
+      if(index > 0) this.refineLevels.setValue(index);
+      this.fineLaneRays.setValue(SHADOW_DETAIL_LANE_RAYS[index]);
+    } });
     //the texels along a side of the lightmap. A change recreates its buffers and starts it over, see update
     //does not influence the performance a lot
 
@@ -318,12 +342,19 @@ export default class VirtualLightmap {
     this.directAccumulationMax = pgShared.addParamInt('directAccumulationMax', 64, 4, 127, pgSharedParams);
     //the visibility has finer texels where its samples vary, at the edges of the shadows: the tiles of the levels
     //below the texels of the cells, which only get a place there. The resolve reads the visibility there, which is
-    //that of the texels of the pixel where those have nothing. See getFineTexels in updateVirtualLightmap.wgsl
-    pgShared.addParamBool('refineVisibility', true, pgSharedParams);
+    //that of the texels of the pixel where those have nothing. See getFineTexels in updateVirtualLightmap.wgsl. Set by
+    //shadowDetail
+    this.refineVisibility = pgShared.addParamBool('refineVisibility', SHADOW_DETAIL_DEFAULT > 0, pgSharedParams);
     //the levels below the texels of the cells the finest visibility texels are, at refineVisibility: 2 is 4 times the
-    //resolution of the indirect light along a side, 3 is 8 times. Those are 1 pixel at texelsPerPixel .25 and get a
-    //sample only in the frames a cell picks a pixel in them, so 3 converges slowly
-    pgShared.addParamInt('refineLevels', 2, 1, 3, pgSharedParams);
+    //resolution of the indirect light along a side, 3 is 8 times. Those are 1 pixel at texelsPerPixel .25, they get
+    //their samples from the lanes of the cells (see fineLaneRays). Set by shadowDetail
+    this.refineLevels = pgShared.addParamInt('refineLevels', Math.max(SHADOW_DETAIL_DEFAULT, 1), 1, 3, pgSharedParams);
+    //the fine visibility texels per screen pixel at most, along a side: the levels of refineLevels that would be finer are
+    //left out, as texelsPerPixelMax of the sun detail of MapWorld. Finer than the pixels the resolve can't show them,
+    //they only take tiles and spread the samples thinner. At the quality max (texelsPerPixel .35) and 1080p, 8x is
+    //then 4x to 8x by the distance (2.5 levels), at 4K it is 8x. Of the real screen, not of referenceHeight. See
+    //getRefineShift in updateVirtualLightmap.wgsl
+    this.texelsPerPixelMax = pgShared.addParamFloat('texelsPerPixelMax', 1, .25, 4);
     this.tileCountLog = pgShared.addLog('tiles: 0');
     pgShared.collapsed = true;
 
@@ -394,9 +425,17 @@ export default class VirtualLightmap {
     //counts for less when it comes back. See getChangingSamples and markUsed in updateVirtualLightmap.wgsl
     this.changeFrames = pgUpdate.addParamFloat('changeFrames', 30, 4, 120, params2);
     //changeFrames for the sun visibility of the texels, at most changeFrames: their indirect light and their sun have
-    //their own history. Lower follows a moving shadow closer, higher is less noise in its penumbra. See getCountMax in
+    //their own history. Lower follows a moving shadow closer, higher is less noise in its penumbra. 4: the fine texels
+    //held about 2 frames before (their history was cut by a quarter per level, see getDirectSamples), now they get the
+    //frames of this, and the lane samples (fineLaneRays) keep the noise of 4 below that of those 2. See getCountMax in
     //updateVirtualLightmap.wgsl
-    pgUpdate.addParamFloat('directChangeFrames', 8, 1, 120, params2);
+    pgUpdate.addParamFloat('directChangeFrames', 4, 1, 120, params2);
+    //the sun rays every lane of a refined cell traces at a pixel of the cell of its own, for the fine visibility texels
+    //there. The finest of shadowDetail 8x are about a pixel, they got a sample of traceLanes rays only in the frames a
+    //cell picked their pixel: with these about fineLaneRays + 1 times the rays per frame, so they converge that much faster
+    //and follow a moving sun. Costs the rays, in the cells at the edges of the shadows only. 0: only the pixel of the
+    //cell, as the paths. See getLaneTexels in updateVirtualLightmap.wgsl
+    this.fineLaneRays = pgUpdate.addParamInt('fineLaneRays', SHADOW_DETAIL_LANE_RAYS[SHADOW_DETAIL_DEFAULT], 0, 8, params2);
     //how far a model that is dragged changes the lighting: times the part of the hemisphere of a texel it covers. The
     //texels there get the short history of changeFrames, the rest of the scene stays as it is. Higher reaches further
     //but is more noise around the model, 0 is only the model itself and its sun shadow. See getDragInfluence
@@ -507,6 +546,7 @@ export default class VirtualLightmap {
       s.setFloat('lightChangeStart', this.lightChangeStart);
       s.setFloat('lightChangeEnd', this.lightChangeEnd);
       s.setFloat('pixelScale', gBuffer.height / this.referenceHeight);
+      s.setFloat('texelsPerPixelMax', this.getTexelsPerPixelMax(gBuffer));
       s.setVector3('cameraPosition', camera.worldPosition);
       s.setMatrix('inverseView', camera.viewMatrix.inverse);
       s.setMatrix('inverseProjection', camera.projectionMatrix.inverse);
@@ -573,6 +613,7 @@ export default class VirtualLightmap {
     this.resolveMaterial.setMatrix('inverseProjection', camera.projectionMatrix.inverse);
     this.resolveMaterial.setVector2('resolution', gBuffer.size);
     this.resolveMaterial.setFloat('pixelSize', this.getPixelSize(camera, gBuffer));
+    this.resolveMaterial.setFloat('texelsPerPixelMax', this.getTexelsPerPixelMax(gBuffer));
     this.resolveMaterial.setTexture('normalDepthTexture', gBuffer.views[1]);
     this.resolveMaterial.setTexture('albedoTexture', gBuffer.views[0]);
     this.resolveMaterial.setTexture('modelTexture', gBuffer.views[2]);
@@ -720,6 +761,12 @@ export default class VirtualLightmap {
   //constant of the shaders, so a resize that changes it compiles them again
   private getCellSize(gBuffer:RenderTexture) {
     return Math.max(1, Math.round(this.referenceCellSize.value * gBuffer.height / this.referenceHeight));
+  }
+
+  //texelsPerPixelMax in texels per pixel of a screen referenceHeight high, as texelsPerPixel: the pixels of a higher
+  //screen are smaller, it can show finer texels
+  private getTexelsPerPixelMax(gBuffer:RenderTexture) {
+    return this.texelsPerPixelMax.value * gBuffer.height / this.referenceHeight;
   }
 
   //the world size of a pixel at distance 1, of a screen referenceHeight pixels high: not of the real screen, so the texels
