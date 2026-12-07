@@ -27,14 +27,74 @@ const MESH_LEAF = 0x80000000;
 const MESH_EMPTY = 0xFFFFFFFF;
 //MESH_TRANSMIT_FLAG of rayTraceScene.wgsl, in the chart of a triangle that lets light through
 const MESH_TRANSMIT_FLAG = 0x80000000;
+//2 points of an island near each other in the chart that are more than this times further apart in the scene (plus a
+//quarter of chartGap) are on parts of it that fold over each other: they go into 2 charts, see splitFoldedCharts. More
+//than 1, so a chart that is a bit stretched is not cut up
+const CHART_FOLD_RATIO = 2;
+//the steps along a side of the lattice of points of a triangle that isChartConflict tests
+const CHART_LATTICE = 4;
+
+//the barycentrics (of corners 1 and 2) of the point of a 2D triangle nearest to (x, y), into closest: the triangle at
+//offset o of c (x0, y0, x1, y1, x2, y2). From Ericson, Real-Time Collision Detection 5.1.5
+const closest = new Float64Array(2);
+function closestOnTriangle(x: number, y: number, c: Float64Array, o: number) {
+  const abx = c[o + 2] - c[o], aby = c[o + 3] - c[o + 1], acx = c[o + 4] - c[o], acy = c[o + 5] - c[o + 1];
+  const apx = x - c[o], apy = y - c[o + 1];
+  const d1 = abx * apx + aby * apy, d2 = acx * apx + acy * apy;
+  const set = (u: number, v: number) => { closest[0] = u; closest[1] = v; };
+  if(d1 <= 0 && d2 <= 0) return set(0, 0);
+  const bpx = x - c[o + 2], bpy = y - c[o + 3];
+  const d3 = abx * bpx + aby * bpy, d4 = acx * bpx + acy * bpy;
+  if(d3 >= 0 && d4 <= d3) return set(1, 0);
+  const vc = d1 * d4 - d3 * d2;
+  if(vc <= 0 && d1 >= 0 && d3 <= 0) return set(d1 / (d1 - d3), 0);
+  const cpx = x - c[o + 4], cpy = y - c[o + 5];
+  const d5 = abx * cpx + aby * cpy, d6 = acx * cpx + acy * cpy;
+  if(d6 >= 0 && d5 <= d6) return set(0, 1);
+  const vb = d5 * d2 - d1 * d6;
+  if(vb <= 0 && d2 >= 0 && d6 <= 0) return set(0, d2 / (d2 - d6));
+  const va = d3 * d6 - d5 * d4;
+  if(va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0){
+    const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+    return set(1 - w, w);
+  }
+  const sum = va + vb + vc;
+  //a triangle without area: its first corner
+  if(sum == 0) return set(0, 0);
+  set(vb / sum, vc / sum);
+}
+
+//the 2D triangles a and b of c (see closestOnTriangle) overlap by more than a touch (an edge or a corner they share):
+//no axis of their edges separates them
+function isUVOverlap(c: Float64Array, a: number, b: number): boolean {
+  const oa = a * 6, ob = b * 6;
+  for(let side = 0; side < 2; side++){
+    const o = side == 0 ? oa : ob;
+    for(let e = 0; e < 3; e++){
+      const e1 = (e + 1) % 3;
+      const nx = c[o + e1 * 2 + 1] - c[o + e * 2 + 1], ny = c[o + e * 2] - c[o + e1 * 2];
+      let minA = Infinity, maxA = -Infinity, minB = Infinity, maxB = -Infinity;
+      for(let k = 0; k < 3; k++){
+        const da = c[oa + k * 2] * nx + c[oa + k * 2 + 1] * ny, db = c[ob + k * 2] * nx + c[ob + k * 2 + 1] * ny;
+        minA = Math.min(minA, da); maxA = Math.max(maxA, da);
+        minB = Math.min(minB, db); maxB = Math.max(maxB, db);
+      }
+      //for the rounding of the UVs: a part of the extent along the axis (both are in units of the length of the axis)
+      const eps = Math.max(maxA - minA, maxB - minB) * 1e-4;
+      if(maxA <= minB + eps || maxB <= minA + eps) return false;
+    }
+  }
+  return true;
+}
 
 /*
 A triangle mesh with lightmap UVs, for the ray tracer of rayTraceScene.wgsl and the virtual lightmap.
 -the positions are scaled to fit the -1 to 1 cube, like the primitives: the transform of the model gives it its size
 -the charts are the UV islands: the triangles connected by shared edges, with the same UV winding. A mirrored half of a
- mesh (the same UVs, the other winding) is a chart of its own, so the UVs don't have to be unique. A chart is a surface of
- the virtual lightmap like a face of a cube, see getSurface in virtualLightmap.wgsl: its texels are never shared with
- another chart, and the coarser levels never mix 2 charts. So the charts need no padding and the lightmap no dilation:
+ mesh (the same UVs, the other winding) is a chart of its own, so the UVs don't have to be unique. An island that folds
+ over itself is split into charts that don't, see splitFoldedCharts. A chart is a surface of the virtual lightmap like
+ a face of a cube, see getSurface in virtualLightmap.wgsl: its texels are never shared with another chart, and the
+ coarser levels never mix 2 charts. So the charts need no padding and the lightmap no dilation:
  the texels a chart has outside its triangles are never sampled, and the resolve weights the texels by their sample count
 -a chart has its own scale, from its area in m and in UV: an unwrap where the islands have a different texel density
  still gets the same texels per m everywhere. Every vertex of a triangle gets its position in the chart in local units,
@@ -85,6 +145,8 @@ export default class LightmapMesh {
   //per triangle corner, in local units
   private chartCoords: Float32Array;
   private chartSizes: Float32Array;
+  //in local units, see splitFoldedCharts
+  private chartGap = 0;
 
   private nodeMin: number[] = [];
   private nodeMax: number[] = [];
@@ -93,9 +155,12 @@ export default class LightmapMesh {
   //the triangle of every part, in BVH order
   private parts: Uint32Array;
 
-  //colors: per triangle, see packColor. White when null
-  constructor(positions: Float32Array, normals: Float32Array, uvs: Float32Array, indices: Uint32Array, colors: Uint32Array | null = null) {
+  //colors: per triangle, see packColor. White when null. chartGap: in the units of positions, how far apart in a chart
+  //the parts of an island that folds over itself are kept, see splitFoldedCharts. The size of the coarser texels it is
+  //seen with: 1% of the size of the mesh when not given
+  constructor(positions: Float32Array, normals: Float32Array, uvs: Float32Array, indices: Uint32Array, colors: Uint32Array | null = null, chartGap?: number) {
     this.positions = this.normalize(positions);
+    this.chartGap = chartGap !== undefined ? chartGap / this.sourceScale : .02;
     this.normals = normals;
     this.uvs = uvs;
     this.indices = indices;
@@ -175,8 +240,8 @@ export default class LightmapMesh {
     return Math.sqrt(x * x + y * y + z * z);
   }
 
-  //the UV islands, see the class comment. The vertices of an edge have one UV each, so triangles that share an edge are
-  //next to each other in UV too. Returns the chart count
+  //the UV islands (see the class comment), split where they fold over themselves (see splitFoldedCharts). The vertices of
+  //an edge have one UV each, so triangles that share an edge are next to each other in UV too. Returns the chart count
   private createCharts(): number {
     const parent = new Uint32Array(this.triangleCount).map((_, i) => i);
     const find = (i: number): number => {
@@ -195,6 +260,12 @@ export default class LightmapMesh {
     const vertexCount = this.positions.length / 3;
     const edges = new Map<number, number>();
     const idx = this.indices;
+    //the triangles every triangle is joined to by an edge, -1 for none. At most 3: the third triangle of an edge that
+    //has more (not a manifold) joins the island, but is not a neighbour for the growth of splitFoldedCharts
+    const neighbours = new Int32Array(this.triangleCount * 3).fill(-1);
+    const link = (a: number, b: number) => {
+      for(let k = 0; k < 3; k++) if(neighbours[a * 3 + k] < 0){ neighbours[a * 3 + k] = b; return; }
+    };
     for(let t = 0; t < this.triangleCount; t++){
       for(let e = 0; e < 3; e++){
         const a = idx[t * 3 + e], b = idx[t * 3 + (e + 1) % 3];
@@ -208,22 +279,252 @@ export default class LightmapMesh {
         if(signs[t] * signs[other] >= 0){
           const rootA = find(t), rootB = find(other);
           if(rootA != rootB) parent[rootA] = rootB;
+          link(t, other);
+          link(other, t);
         }
       }
     }
 
-    const chartOfRoot = new Map<number, number>();
+    const islandOfRoot = new Map<number, number>();
+    const islands = new Uint32Array(this.triangleCount);
     for(let t = 0; t < this.triangleCount; t++){
       const root = find(t);
-      let chart = chartOfRoot.get(root);
-      if(chart === undefined){
-        chart = chartOfRoot.size;
-        chartOfRoot.set(root, chart);
+      let island = islandOfRoot.get(root);
+      if(island === undefined){
+        island = islandOfRoot.size;
+        islandOfRoot.set(root, island);
       }
-      this.charts[t] = chart;
+      islands[t] = island;
     }
-    if(chartOfRoot.size > 0xffff) LogGL.error('LightmapMesh: more charts than the surface id of getSurface has bits for');
-    return chartOfRoot.size;
+    const chartCount = this.splitFoldedCharts(islands, islandOfRoot.size, signs, neighbours);
+    if(chartCount > 0xffff) LogGL.error('LightmapMesh: more charts than the surface id of getSurface has bits for');
+    return chartCount;
+  }
+
+  /*
+  The UVs of a mesh are those of its textures (see Scene), which may overlap: in Sponza the vaults of the galleries fold
+  over themselves where they come down to the columns and the corbels, so 2 webs of a vault up to a m apart that face 90
+  degrees apart would share texels. A texel is the mean of the light of the points in it, so that showed as dark wedges
+  with the straight edges of the triangles. An island that overlaps itself is split into charts that don't: grown from
+  a seed over its edges, the smoothest edge first (the least angle between the faces), so the parts of the surface that
+  bend least are taken first and a cut falls where it bends: in the vaults on the groins, where the webs meet. A
+  triangle is left for a next chart when it conflicts with one the chart has: they are within chartGap of each other in
+  the chart, but further apart in the scene than CHART_FOLD_RATIO times that plus a quarter of chartGap (see
+  isChartConflict). chartGap and not only the overlap: the
+  coarser texels of a chart (and the feed texels the rays read, see getCachedLighting in updateVirtualLightmap.wgsl) take
+  the light of everything near in the chart. Only an island with 2 triangles that overlap in the chart and conflict is
+  split, the others are 1 chart as they were: an island that only comes near itself is left as it is, the test for that
+  costs too much for every island. Those that overlap where they are near in the scene too (small objects in Sponza)
+  would gain nothing.
+  islands: the island of every triangle, signs: the UV winding of every triangle (0 without UV area), neighbours: see
+  createCharts. Sets this.charts, returns the chart count
+   */
+  private splitFoldedCharts(islands: Uint32Array, islandCount: number, signs: Int8Array, neighbours: Int32Array): number {
+    const count = this.triangleCount;
+    const idx = this.indices, p = this.positions;
+    //the triangles of every island, in triangle order
+    const islandStart = new Uint32Array(islandCount + 1);
+    for(let t = 0; t < count; t++) islandStart[islands[t] + 1]++;
+    for(let i = 0; i < islandCount; i++) islandStart[i + 1] += islandStart[i];
+    const islandTriangles = new Uint32Array(count);
+    const fill = islandStart.slice(0, islandCount);
+    for(let t = 0; t < count; t++) islandTriangles[fill[islands[t]]++] = t;
+
+    //the scale of every island from UV to local units, as in layoutCharts, and the corners of every triangle in the chart
+    //of its island: x0, y0, x1, y1, x2, y2 in local units, from the UV origin
+    const area = new Float64Array(islandCount), uvArea = new Float64Array(islandCount);
+    for(let t = 0; t < count; t++){
+      area[islands[t]] += this.getArea(t);
+      uvArea[islands[t]] += Math.abs(this.getUVArea(t));
+    }
+    const uv = this.uvs;
+    const corners = new Float64Array(count * 6);
+    for(let t = 0; t < count; t++){
+      const island = islands[t];
+      const scale = uvArea[island] > 0 ? Math.sqrt(area[island] / uvArea[island]) : 0;
+      for(let k = 0; k < 3; k++){
+        corners[t * 6 + k * 2] = uv[idx[t * 3 + k] * 2] * scale;
+        corners[t * 6 + k * 2 + 1] = uv[idx[t * 3 + k] * 2 + 1] * scale;
+      }
+    }
+
+    let chartCount = 0;
+    for(let island = 0; island < islandCount; island++){
+      const triangles = islandTriangles.subarray(islandStart[island], islandStart[island + 1]);
+      const folded = triangles.length > 1 && uvArea[island] > 0 &&
+        this.visitChartPairs(triangles, signs, corners, 0, (a, b) => isUVOverlap(corners, a, b) && this.isChartConflict(corners, a, b));
+      if(!folded){
+        for(const t of triangles) this.charts[t] = chartCount;
+        chartCount++;
+        continue;
+      }
+
+      //the conflicts of every triangle, see isChartConflict
+      const conflicts = new Map<number, number[]>();
+      this.visitChartPairs(triangles, signs, corners, this.chartGap, (a, b) => {
+        if(!this.isChartConflict(corners, a, b)) return false;
+        if(!conflicts.has(a)) conflicts.set(a, []);
+        if(!conflicts.has(b)) conflicts.set(b, []);
+        conflicts.get(a)!.push(b);
+        conflicts.get(b)!.push(a);
+        return false;
+      });
+
+      //the face normals, for the order of the growth
+      const normals = new Float64Array(triangles.length * 3);
+      const local = new Map<number, number>();
+      triangles.forEach((t, i) => {
+        local.set(t, i);
+        const a = idx[t * 3] * 3, b = idx[t * 3 + 1] * 3, c = idx[t * 3 + 2] * 3;
+        const e1x = p[b] - p[a], e1y = p[b + 1] - p[a + 1], e1z = p[b + 2] - p[a + 2];
+        const e2x = p[c] - p[a], e2y = p[c + 1] - p[a + 1], e2z = p[c + 2] - p[a + 2];
+        const x = e1y * e2z - e1z * e2y, y = e1z * e2x - e1x * e2z, z = e1x * e2y - e1y * e2x;
+        const length = Math.sqrt(x * x + y * y + z * z) || 1;
+        normals.set([x / length, y / length, z / length], i * 3);
+      });
+      const chartOf = new Int32Array(triangles.length).fill(-1);
+      //the seeds: the largest triangles first
+      const seeds = Array.from(triangles.keys()).sort((a, b) => this.getArea(triangles[b]) - this.getArea(triangles[a]));
+      //a min heap of [cost, order, triangle]: the angle between the faces of the edge it was reached by, then first
+      //reached first
+      const heap: [number, number, number][] = [];
+      const less = (a: [number, number, number], b: [number, number, number]) => a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]);
+      const push = (entry: [number, number, number]) => {
+        heap.push(entry);
+        let i = heap.length - 1;
+        while(i > 0){
+          const up = (i - 1) >> 1;
+          if(!less(heap[i], heap[up])) break;
+          [heap[up], heap[i]] = [heap[i], heap[up]];
+          i = up;
+        }
+      };
+      const pop = () => {
+        const top = heap[0];
+        const last = heap.pop()!;
+        if(heap.length){
+          heap[0] = last;
+          let i = 0;
+          for(;;){
+            const l = i * 2 + 1, r = l + 1;
+            let m = i;
+            if(l < heap.length && less(heap[l], heap[m])) m = l;
+            if(r < heap.length && less(heap[r], heap[m])) m = r;
+            if(m == i) break;
+            [heap[m], heap[i]] = [heap[i], heap[m]];
+            i = m;
+          }
+        }
+        return top;
+      };
+      let order = 0;
+      const firstChart = chartCount;
+      for(const seed of seeds){
+        if(chartOf[seed] >= 0) continue;
+        const chart = chartCount++;
+        push([0, order++, seed]);
+        while(heap.length){
+          const i = pop()[2];
+          if(chartOf[i] >= 0) continue;
+          const t = triangles[i];
+          if(conflicts.get(t)?.some(other => chartOf[local.get(other)!] == chart)) continue;
+          chartOf[i] = chart;
+          this.charts[t] = chart;
+          for(let k = 0; k < 3; k++){
+            const n = neighbours[t * 3 + k];
+            if(n < 0) continue;
+            const j = local.get(n)!;
+            if(chartOf[j] >= 0) continue;
+            const cos = normals[i * 3] * normals[j * 3] + normals[i * 3 + 1] * normals[j * 3 + 1] + normals[i * 3 + 2] * normals[j * 3 + 2];
+            push([1 - cos, order++, j]);
+          }
+        }
+      }
+      if(LogGL.ENABLED) LogGL.log('LightmapMesh: island', island, 'of', triangles.length, 'triangles folds over itself, split into', chartCount - firstChart, 'charts');
+    }
+    return chartCount;
+  }
+
+  //visits the pairs of triangles of an island with UV area whose boxes in the chart are within gap (local units) of each
+  //other: a sweep over the boxes along x. Stops when visit returns true, and returns whether it did. corners: see
+  //splitFoldedCharts
+  private visitChartPairs(triangles: Uint32Array, signs: Int8Array, corners: Float64Array, gap: number, visit: (a: number, b: number) => boolean): boolean {
+    const list = Array.from(triangles).filter(t => signs[t] != 0);
+    const box = new Float64Array(list.length * 4);
+    list.forEach((t, i) => {
+      const c = t * 6;
+      box[i * 4] = Math.min(corners[c], corners[c + 2], corners[c + 4]);
+      box[i * 4 + 1] = Math.min(corners[c + 1], corners[c + 3], corners[c + 5]);
+      box[i * 4 + 2] = Math.max(corners[c], corners[c + 2], corners[c + 4]);
+      box[i * 4 + 3] = Math.max(corners[c + 1], corners[c + 3], corners[c + 5]);
+    });
+    const order = Array.from(list.keys()).sort((a, b) => box[a * 4] - box[b * 4]);
+    const active: number[] = [];
+    for(const i of order){
+      let kept = 0;
+      for(const j of active){
+        if(box[j * 4 + 2] + gap < box[i * 4]) continue;
+        active[kept++] = j;
+        if(box[j * 4 + 1] <= box[i * 4 + 3] + gap && box[i * 4 + 1] <= box[j * 4 + 3] + gap && visit(list[j], list[i])) return true;
+      }
+      active.length = kept;
+      active.push(i);
+    }
+    return false;
+  }
+
+  //a and b can't be in 1 chart, see splitFoldedCharts: a point of one of them (on a lattice over it) and the nearest
+  //point of the other in the chart are within chartGap, but further apart in the scene than CHART_FOLD_RATIO times their
+  //distance in the chart plus a quarter of chartGap. corners: see splitFoldedCharts
+  private isChartConflict(corners: Float64Array, a: number, b: number): boolean {
+    const gap = this.chartGap, slack = gap / 4;
+    const p = this.positions, idx = this.indices;
+    //no point pair can conflict when the corners furthest apart in the scene are within what the test allows at the
+    //least distance of the boxes in the chart: most pairs
+    let sceneMax2 = 0;
+    for(let i = 0; i < 3; i++){
+      for(let j = 0; j < 3; j++){
+        const ia = idx[a * 3 + i] * 3, ib = idx[b * 3 + j] * 3;
+        const x = p[ia] - p[ib], y = p[ia + 1] - p[ib + 1], z = p[ia + 2] - p[ib + 2];
+        sceneMax2 = Math.max(sceneMax2, x * x + y * y + z * z);
+      }
+    }
+    const ca = a * 6, cb = b * 6;
+    const boxGap = (axis: number) => Math.max(0,
+      Math.min(corners[ca + axis], corners[ca + axis + 2], corners[ca + axis + 4]) - Math.max(corners[cb + axis], corners[cb + axis + 2], corners[cb + axis + 4]),
+      Math.min(corners[cb + axis], corners[cb + axis + 2], corners[cb + axis + 4]) - Math.max(corners[ca + axis], corners[ca + axis + 2], corners[ca + axis + 4]));
+    const gx = boxGap(0), gy = boxGap(1);
+    const allowed = CHART_FOLD_RATIO * Math.sqrt(gx * gx + gy * gy) + slack;
+    if(sceneMax2 <= allowed * allowed) return false;
+
+    for(let side = 0; side < 2; side++){
+      const s = side == 0 ? a : b, o = side == 0 ? b : a;
+      const cs = s * 6, co = o * 6;
+      const s0 = idx[s * 3] * 3, s1 = idx[s * 3 + 1] * 3, s2 = idx[s * 3 + 2] * 3;
+      const o0 = idx[o * 3] * 3, o1 = idx[o * 3 + 1] * 3, o2 = idx[o * 3 + 2] * 3;
+      for(let i = 0; i <= CHART_LATTICE; i++){
+        for(let j = 0; i + j <= CHART_LATTICE; j++){
+          const u = i / CHART_LATTICE, v = j / CHART_LATTICE;
+          const qx = corners[cs] + (corners[cs + 2] - corners[cs]) * u + (corners[cs + 4] - corners[cs]) * v;
+          const qy = corners[cs + 1] + (corners[cs + 3] - corners[cs + 1]) * u + (corners[cs + 5] - corners[cs + 1]) * v;
+          closestOnTriangle(qx, qy, corners, co);
+          const ou = closest[0], ov = closest[1];
+          const dx = corners[co] + (corners[co + 2] - corners[co]) * ou + (corners[co + 4] - corners[co]) * ov - qx;
+          const dy = corners[co + 1] + (corners[co + 3] - corners[co + 1]) * ou + (corners[co + 5] - corners[co + 1]) * ov - qy;
+          const chartDistance = Math.sqrt(dx * dx + dy * dy);
+          if(chartDistance > gap) continue;
+          let scene2 = 0;
+          for(let k = 0; k < 3; k++){
+            const ws = p[s0 + k] + (p[s1 + k] - p[s0 + k]) * u + (p[s2 + k] - p[s0 + k]) * v;
+            const wo = p[o0 + k] + (p[o1 + k] - p[o0 + k]) * ou + (p[o2 + k] - p[o0 + k]) * ov;
+            scene2 += (ws - wo) * (ws - wo);
+          }
+          const limit = CHART_FOLD_RATIO * chartDistance + slack;
+          if(scene2 > limit * limit) return true;
+        }
+      }
+    }
+    return false;
   }
 
   //the scale of every chart from UV to local units, its size and the position of every triangle corner in it

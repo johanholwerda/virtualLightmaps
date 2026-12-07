@@ -34,6 +34,10 @@ export const NOON_SUN_DIRECTION = new Vector3(.35, 1, .12).normalize();
 
 //the export of Crytek Sponza scales its cm by .008. 1.25 more makes them m
 const SPONZA_SCALE = 1.25;
+//in m: how far apart in a lightmap chart the parts of a UV island that folds over itself are kept (see
+//LightmapMesh.splitFoldedCharts), the vaults of the galleries do. The feed texels the rays read are about this size
+//(feedTexelSize of VirtualLightmap), the coarser texels of the cells in the galleries too
+const SPONZA_CHART_GAP = .25;
 //the albedo of the materials of Sponza (by their index in the .glb), the color textures are not used yet (the normal
 //maps are, see NormalMaps). The stone is almost white, the curtains and the banners bright. The materials of the plants
 //and the chains are alpha masked: without their textures they would be solid quads, so they are left out
@@ -355,7 +359,7 @@ export default class Scene {
       return LightmapMesh.packColor(color.x, color.y, color.z, SPONZA_TRANSMISSION[i] ?? 0);
     });
     const colors = geometry.triangleMaterials.map(material => materialColors[material]);
-    this.mesh = new LightmapMesh(geometry.positions, geometry.normals, geometry.uvs, geometry.indices, colors);
+    this.mesh = new LightmapMesh(geometry.positions, geometry.normals, geometry.uvs, geometry.indices, colors, SPONZA_CHART_GAP / SPONZA_SCALE);
     this.normalMaps.init(geometry, this.sponzaLoader.images);
     if(LogGL.ENABLED) LogGL.log('scene: normal maps', this.normalMaps.layerCount, 'on', this.normalMaps.mappedTriangles, 'of', this.mesh.triangleCount, 'triangles');
 
