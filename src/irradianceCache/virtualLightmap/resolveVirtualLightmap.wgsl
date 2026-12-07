@@ -59,6 +59,16 @@ struct Uniforms {
 	tileCount : u32,
 }
 
+/*
+the code of the debug views and of pixelShadowRays is only in the pipeline while it is used: else it takes registers
+from every pixel, so fewer are in flight to hide the waits of the reads of the texels. At 4K the shadow rays made the
+resolve about 1.12 times slower while they were off, the debug views about 1.04 times. See VirtualLightmap.draw
+ */
+//the resolve draws another view than VIEW_FULL, the one of uniforms.view. False: VIEW_FULL
+override DEBUG_VIEWS: bool = false;
+//pixelShadowRays is on, see getPixelShadow
+override PIXEL_SHADOW_RAYS: bool = false;
+
 //the values of uniforms.view, see VirtualLightmapView in VirtualLightmap.ts
 //the scene lit by the indirect light and the sun
 const VIEW_FULL = 0u;
@@ -673,7 +683,7 @@ fn getAdaptiveColor(c: vec3<f32>, surface: Surface, level: u32) -> vec3<f32> {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-	let view = u32(uniforms.view);
+	let view = select(VIEW_FULL, u32(uniforms.view), DEBUG_VIEWS);
 	if(view == VIEW_LIGHTMAP){
 		return vec4(getLightmapColor(input.uv), 1.);
 	}
@@ -714,7 +724,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	}
 	//its own shadow rays where a shadow has an edge, see getPixelShadow. Every pixel at a pixelShadowRays of 2, which
 	//the param doesn't set: a reference of the visibility for tools/bench/shadowBench.mjs
-	let traced = uniforms.pixelShadowRays > .5 && (uniforms.pixelShadowRays > 1.5 || isPixelVaried(surface, u32(indirectLevel)));
+	let traced = PIXEL_SHADOW_RAYS && uniforms.pixelShadowRays > .5 && (uniforms.pixelShadowRays > 1.5 || isPixelVaried(surface, u32(indirectLevel)));
 	if(traced){
 		visibility = vec4(getPixelShadow(worldPosition, normalDepth.xyz, coord, noise), max(visibility.w, 1.));
 	}

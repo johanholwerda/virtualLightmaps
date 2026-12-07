@@ -529,7 +529,8 @@ export default class VirtualLightmap {
     //the pixels whose texels have an edge of a shadow (their visibility varied) trace their own shadow rays every frame,
     //instead of reading the visibility of the texels: sharp per pixel, and it follows a moving sun at once. The TAA pass
     //averages the noise of the penumbra. Costs a ray per pixel there, see getPixelShadow in resolveVirtualLightmap.wgsl
-    pgResolve.addParamBool('pixelShadowRays', false, pgResolveParams);
+    //the PIXEL_SHADOW_RAYS constant too, so the shadow rays are only in the resolve while they are on
+    pgResolve.addParamBool('pixelShadowRays', false, { ...pgResolveParams, callback: (value) => this.resolveMaterial.setConstant('PIXEL_SHADOW_RAYS', value) });
     //the shadow rays per frame of such a pixel: less noise in the penumbra. At 1 the TAA pass leaves the penumbras
     //speckled; 4 is smooth, about 1.5 ms more for the resolve in Sponza at 1080p (1: .4 ms)
     pgResolve.addParamInt('pixelShadowSamples', 4, 1, 8, pgResolveParams);
@@ -724,6 +725,8 @@ export default class VirtualLightmap {
   //temporal: a TAA pass follows, which averages the noise of stochasticLevels. view: what is drawn, see VirtualLightmapView
   public draw(camera:Camera, gBuffer:RenderTexture, destination:RenderTexture | null = null, temporal = false, view = VirtualLightmapView.FULL) {
     this.resolveMaterial.setFloat('view', view);
+    //the code of the debug views only in the pipeline of those, see DEBUG_VIEWS in resolveVirtualLightmap.wgsl
+    this.resolveMaterial.setConstant('DEBUG_VIEWS', view != VirtualLightmapView.FULL);
     this.resolveMaterial.setFloat('stochasticLevel', temporal && this.stochasticLevels.value ? 1 : 0);
     this.resolveMaterial.setFloat('frame', this.renderer.time.frameNumber);
     this.resolveMaterial.setVector3('cameraPosition', camera.worldPosition);

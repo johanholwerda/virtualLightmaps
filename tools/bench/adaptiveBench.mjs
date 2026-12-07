@@ -19,7 +19,7 @@
 //   flicker, the mean change of a pixel from a frame to the next over the last 16 frames
 // cost: the GPU ms per frame and per pass with the day cycle on, the configs in turns in 1 page, --runs times
 // resolve: the GPU ms of the resolve pass alone, for configs that only set uniforms of the resolve: they share the
-//   lightmap, so they take turns every few frames without a reset, and the median per config is far less noisy than
+//   lightmap, so they take turns every few frames without a reset (const.NAME=1: a constant of the resolve), and the median per config is far less noisy than
 //   cost. With the day cycle on (--still: off, after it converged), TAA on (the stochastic levels), --frames per config.
 //   --diff: then also the full and the sunVisibility view of every config without TAA and stochastic levels, in the same
 //   lightmap, against the first config: a config that should look the same differs no more than a second first config
@@ -81,6 +81,13 @@ const SETUP = `(() => {
   });
   b.runGrab = async (n, crop) => { b.grabCrop = crop; await b.run(n); b.grabCrop = null; return b.grabbed; };
   b.go = () => { b.target = Infinity; if (b.paused) { b.paused = false; requestAnimationFrame(t => ic.update(t)); } };
+  //the uniforms of a config of the resolve command, and const.NAME: a constant of the resolve (which compiles it again)
+  b.setResolve = (uniforms) => {
+    for (const [k, v] of uniforms) {
+      if (k.startsWith('const.')) b.vl.resolveMaterial.setConstant(k.slice(6), v != 0);
+      else if (k != 'adaptive') b.setU(k, v);
+    }
+  };
   b.setU = (name, v) => { for (const s of [...b.vl.updateShaders, b.vl.resolveMaterial]) if (s.hasUniform(name)) s.setFloat(name, v); };
   //a name vl.x sets the param x of the VirtualLightmap instead of a uniform
   //adaptive is a param that sets a constant of the shaders: they compile again, which the frames after it wait for
@@ -394,7 +401,7 @@ try {
         for (let f = 0; f < frames; f += turn) {
           for (let j = 0; j < configs.length; j++) {
             const c = (f / turn) % 2 ? configs.length - 1 - j : j;
-            for (const [k, v] of configs[c].uniforms) if (k != 'adaptive') b.setU(k, v);
+            b.setResolve(configs[c].uniforms);
             current = -1;
             await b.wait(100);
             current = c; skip = 0;
@@ -415,7 +422,7 @@ try {
           b.mode(mode);
           images[mode] = [];
           for (const config of configs) {
-            for (const [k, v] of config.uniforms) if (k != 'adaptive') b.setU(k, v);
+            b.setResolve(config.uniforms);
             await b.run(diffTaa ? 60 : 2);
             images[mode].push(b.toB64(await b.runGrab(1, view.crop)));
           }

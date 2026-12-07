@@ -89,10 +89,13 @@ const SETUP = `(() => {
     return out;
   };
   b.toB64 = (f) => { const u = new Uint8Array(f.length); for (let i = 0; i < f.length; i++) u[i] = Math.round(f[i]); let s = ''; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768)); return btoa(s); };
+  //the PIXEL_SHADOW_RAYS constant of the resolve, in the sources that have it
+  b.setShadowRays = (on) => { const m = b.vl.resolveMaterial; if (m.constants.has('PIXEL_SHADOW_RAYS')) m.setConstant('PIXEL_SHADOW_RAYS', on); };
   b.mode = (name) => b.draw.drawMode.setValue(b.modeNames.indexOf(name));
   //the per pixel reference of the visibility: every pixel traces its rays, averaged over frames
   b.reference = async (crop, frames = 256) => {
     b.setU('pixelShadowRays', 2);
+    b.setShadowRays(true);
     b.setU('pixelShadowSamples', 8);
     const sum = new Float32Array(crop[2] * crop[3]);
     for (let f = 0; f < frames; f++) {
@@ -101,6 +104,7 @@ const SETUP = `(() => {
     }
     for (let i = 0; i < sum.length; i++) sum[i] /= frames;
     b.setU('pixelShadowRays', 0);
+    b.setShadowRays(false);
     return sum;
   };
   b.tiles = async () => (await b.ic.renderer.readBuffer(b.vl.traceArgsBuffer, Uint32Array))[6];
