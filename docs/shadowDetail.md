@@ -158,7 +158,8 @@ reads it there, so refinement never recurses. A cell refines all its fine levels
 
 **Lifetime.** Only `findOrInsert` marks a tile as used. So fine tiles are kept alive only by cells that are near a
 varied texel. Once the shadow edge moves away, they go stale and are evicted like any tile that is out of view.
-There is no separate pool or eviction for them.
+There is no separate pool or eviction for them. Their texels are cleared after a change of the sun they missed
+(`resetStaleFine`, see section 7).
 
 ### Samples flow coarse to fine
 
@@ -251,6 +252,16 @@ per texel (`getTexelSeed`, `getVisibilitySampleNumber`), so each texel walks its
   was sampled since the drag is the frame of its claim. A fine texel gets that frame when a sample is added to it
   (`stampFine`), by a cell or by a lane, not when a cell bids: a cell that doesn't refine bids on its own texel, and
   only the winner adds to its fine texels.
+- **Stale fine texels after the light stops.** Fine tiles are not aged by `markUsed` (see Lifetime), and below a
+  converged cell texel their texels get no samples. So the fine tiles of where the shadow edges were before a change
+  of the sun kept the old shadows. That includes the ones that come back in view when the camera returns or moves to
+  another distance: the fine levels of one view are the cell levels of a closer one. Their samples were all the resolve
+  read, so they showed as blocks of old light or shadow until they were evicted. Once the light stops, `resetStaleFine`
+  clears any fine texel of the pixel of a cell or of a lane that was last sampled more than `directChangeFrames` frames
+  of the change before its end (the frame of its claim). The resolve then shows the coarser visibility there until
+  refined cells fill it again. Not while the light changes: there the fine texels of non-refined cells get a sample only
+  every tens of frames by design. Cleared, they showed the coarser level in between, with 6% more error at `8x` and
+  more flicker.
 - **Refresh after the light stops.** `refresh_main` reduces the visibility count to
   `directAccumulationMax * refreshFraction` on the *first* refresh only. The second refresh passes 255, which leaves
   the visibility alone: its short history means it lags very little.

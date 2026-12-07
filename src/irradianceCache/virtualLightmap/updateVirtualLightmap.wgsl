@@ -1805,6 +1805,34 @@ fn resetStaleTexel(index: u32, visibility: bool, indirect: bool) {
 	}
 }
 
+/*
+a fine visibility texel (see getFineTexels) that missed the last part of a change of the sun is cleared once the sun
+stopped: it has no samples, so the resolve shows the coarser visibility there (see getVisibilityLevel in
+resolveVirtualLightmap.wgsl), until the cells that refine fill it again from that.
+Its tile is only marked used by the cells of a varied texel (see getFineTexels), so it isn't aged by markUsed like the
+tiles of the texels of the cells. And a cell that doesn't refine only adds to it when it wins the bid of the texel of
+its level, which is resolved again soon after the sun stops: a texel of about a pixel then got none. So the fine tiles
+of where the edges of the shadows were before the change, and the ones that come back in view (the camera went
+elsewhere and back, or to another distance: the fine tiles of a view are the texels of a closer one), kept the old
+shadows in blocks of their tiles until they were evicted, as their samples were all the resolve read. Sponza, 1080p,
+medium, 8x: after the sun turned 30 degrees and the camera went back to where it was before, 0.6% of the pixels of the
+visibility were more than a quarter off after 300 frames, now .01% after 30 and none after 300.
+The frame of its claim is the frame it was last sampled in (see stampFine). Missed: the light changed for more than
+directChangeFrames frames since then, the history it holds. Not while the light changes: the fine texels of a cell that
+doesn't refine get a sample in 1 of tens of frames by design (see getDirectSamples), cleared they showed the coarser
+level in between, 6% more error at 8x while the sun turned and more flicker. Called for the fine texels of the pixel of
+a cell (claim_main) and of a lane (getLaneTexels), which reach all of them within a few frames
+ */
+fn resetStaleFine(index: u32) {
+	if(uniforms.lightChanging != 0u){
+		return;
+	}
+	let frames = min(uniforms.directChangeFrames, uniforms.changeFrames);
+	if(getStaleFrames(getLastSampled(getClaimIndex(index, CLAIM_VISIBILITY))) > frames){
+		capVisibility(index, 0.);
+	}
+}
+
 //the claim at claimIndex gets the bid key of this frame when it is higher, see claim_main
 fn bid(claimIndex: u32, key: u32) {
 	//atomicMax within the frame: a bid of an earlier frame is replaced whatever its value. A spurious failure retries
@@ -1903,9 +1931,11 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 		let varied = isCellVaried();
 		fines = getFineTexels(varied);
 		refined = varied && getFinestTexel(fines) != TILE_NONE;
-		if(uniforms.dragStrokeEnd != 0u){
-			for(var i = 0u; i < REFINE_LEVELS_MAX; i++){
-				if(fines[i] != TILE_NONE){
+		for(var i = 0u; i < REFINE_LEVELS_MAX; i++){
+			if(fines[i] != TILE_NONE){
+				//before the count of the finest is read below, as for the drag resets
+				resetStaleFine(fines[i]);
+				if(uniforms.dragStrokeEnd != 0u){
 					resetStaleTexel(fines[i], true, false);
 				}
 			}
@@ -2209,9 +2239,10 @@ fn getLaneTexels(cellID: vec2<u32>, lane: u32, lanes: u32) -> LaneTexels {
 	if(finest == TILE_NONE){
 		return result;
 	}
-	if(uniforms.dragStrokeEnd != 0u){
-		for(var i = 0u; i < REFINE_LEVELS_MAX; i++){
-			if(result.fines[i] != TILE_NONE){
+	for(var i = 0u; i < REFINE_LEVELS_MAX; i++){
+		if(result.fines[i] != TILE_NONE){
+			resetStaleFine(result.fines[i]);
+			if(uniforms.dragStrokeEnd != 0u){
 				resetStaleTexel(result.fines[i], true, false);
 			}
 		}
