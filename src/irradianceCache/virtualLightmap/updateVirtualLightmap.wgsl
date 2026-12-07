@@ -6,6 +6,9 @@ override TRACE_GROUP_SIZE: u32;
 //true: a new tile takes the place of the first unused tile of its probe sequence instead of the one that was unused the
 //longest, see findOrInsert
 override EVICT_FIRST: bool = false;
+//the threads of trace_main that count near hits, TRACE_GROUP_SIZE with ADAPTIVE_LIGHTMAP, else 1: nearSums takes no
+//workgroup memory then
+override NEAR_SUM_COUNT: u32 = 1u;
 
 struct Uniforms {
 	resolution : vec2<f32>,
@@ -113,6 +116,13 @@ struct Uniforms {
 	//the fine visibility texels per pixel of the screen at most, along a side, in texels per pixel of a screen
 	//referenceHeight high as texelsPerPixel: see getRefineShift
 	texelsPerPixelMax : f32,
+	//with ADAPTIVE_LIGHTMAP (see getAdaptiveLevel): the rms the indirect light of a level may be off a steady gradient,
+	//as a part of its luminance, before the finer level is traced, see fitTexels
+	adaptiveThreshold : f32,
+	//and the finer level is traced where adaptiveNearRays of the paths of a cell hit within adaptiveNear texels of the
+	//level, see trace_main
+	adaptiveNear : f32,
+	adaptiveNearRays : u32,
 }
 
 const DRAG_STROKE_COUNT = 4u;
@@ -182,12 +192,13 @@ cleared then, so a feed tile, which never writes it, has none: VIEW_LIGHTMAP of 
 //per texel 2 words: the highest bid of the cells that sample its visibility this frame, then of the ones that trace its
 //indirect light, see claim_main and getClaimIndex. Their frame is also when the texel was last sampled, see resetStaleTexel
 @group(0) @binding(11) var<storage, read_write> claimBuffer : array<atomic<u32>>;
-//4 lists with a slot per cell, in the 1 buffer as the shader is at the limit of 10 storage buffers. See getCellSlot
+//5 lists with a slot per cell (the last one only with ADAPTIVE_LIGHTMAP), in the 1 buffer as the shader is at the limit of 10 storage buffers. See getCellSlot
 //-the cells that trace paths, that won the bid of their indirect texel, x | y << 16
 //-the cells that only trace the visibility of the sun, that won the bid of their visibility texel only
 //-per cell the texel it bids on for its visibility this frame (a texel index of getTexelIndex), TILE_NONE when it has
 // none. From claim_main to select_main and the trace passes, which then don't have to look up the texel again
 //-the same for its indirect light
+//-per cell the texel its paths go to, written with the bid on its indirect texel: see TraceTexel
 @group(0) @binding(12) var<storage, read_write> traceCells : array<u32>;
 //0 to 2 the workgroups of trace_main (x, y, z), 3 the count of its cells. Copied to the indirect buffer, which can't be
 //bound as storage in the same dispatch.
@@ -522,12 +533,16 @@ The sun visibility the same with directChangeFrames: a shadow that moves is shar
 light changes slowly and is noisy. With 1 history for both the shadows trailed copies of themselves, or the bounce
 light was noisy.
 refined: the cell bids on its finest fine visibility texel (see getFineTexels), so the texel of the cell gets the
-samples of the winners of all the finest texels below it, see getDirectSamples
+samples of the winners of all the finest texels below it, see getDirectSamples.
+traceLevel: the level above the texel of the cell that its paths go to (ADAPTIVE_LIGHTMAP, see getAdaptiveLevel), 0
+without it. count is then of that texel: while the light changes the cells bid on it, it gets the samples of 1 of
+its cells per frame, so it holds the samples of changeFrames frames at its own rate. Not 4 times those of the texel of
+the cell per level, as an ancestor of 4 texels that each trace: it would hold 4 times the frames per level
  */
-fn getCountMax(point: CellPoint, refined: bool) -> CountMax {
+fn getCountMax(point: CellPoint, refined: bool, traceLevel: u32) -> CountMax {
 	let paths = f32(uniforms.sampleCount);
 	let directFrames = min(uniforms.directChangeFrames, uniforms.changeFrames);
-	let offset = i32(getIndirectOffset());
+	let offset = i32(getIndirectOffset() + traceLevel);
 	if(uniforms.lightChanging != 0u){
 		let direct = min(getDirectSamples(point, directFrames, refined), vec2(uniforms.directAccumulationMax));
 		return CountMax(getChangingSamples(point, uniforms.changeFrames, offset) * paths, true, direct.x, true, direct.y);
@@ -636,12 +651,15 @@ in the same frame, 4 per level: as a plain read and write most of them got lost,
 last write won. So the texel is locked for the update, with the sign bit of its count.
 The update is inside the loop, in the branch of the thread that got the lock: the threads of a workgroup run in step, so
 one that leaves the loop with the lock waits there until the others leave it too, which they don't without the lock.
-A new texel starts from prior, the texel of the level above, as at most seedCount paths.
+A new texel starts from prior, the texel of the level above, as at most seedCount paths. A texel that was filled from
+a coarser level (TEXEL_FILLED, see fillTexel) starts from that lighting the same way: it is traced from now on, and
+its fill counted as many paths as the coarser level has, which the first samples would hardly move. The sample clears
+the flag, TEXEL_NEAR stays, and is set by near (see trace_main): under the lock, a sample of another cell stores the word.
 When the lock is not got the sample is dropped and prior is returned.
 weight: the paths of the sample, countMax: the paths the texel holds at most, see addSample.
 withGradient: the gradient of the sample goes in texelExtraBuffer too, see Texel
  */
-fn addTexelSample(index: u32, sample: Texel, weight: f32, prior: Texel, countMax: f32, withGradient: bool) -> Texel {
+fn addTexelSample(index: u32, sample: Texel, weight: f32, prior: Texel, countMax: f32, withGradient: bool, near: bool) -> Texel {
 	let rg = &lightingBuffer[index * 2u];
 	let ba = &lightingBuffer[index * 2u + 1u];
 	let gradientIndex = getTexelExtraIndex(index) + 1u;
@@ -649,12 +667,15 @@ fn addTexelSample(index: u32, sample: Texel, weight: f32, prior: Texel, countMax
 	for(var i = 0u; i < TEXEL_LOCK_TRIES; i++){
 		let unlocked = atomicLoad(ba) & ~TEXEL_LOCK;
 		if(atomicCompareExchangeWeak(ba, unlocked, unlocked | TEXEL_LOCK).exchanged){
-			var texel = Texel(unpackLighting(vec2(atomicLoad(rg), unlocked)), vec3(0.));
+			let rgOld = atomicLoad(rg);
+			var texel = Texel(unpackLighting(vec2(rgOld, unlocked)), vec3(0.));
 			if(withGradient){
 				texel.gradient = unpackGradient(atomicLoad(&texelExtraBuffer[gradientIndex])) * getLuminance(texel.lighting.rgb);
 			}
 			if(texel.lighting.a == 0. && prior.lighting.a > 0.){
 				texel = Texel(vec4(prior.lighting.rgb, min(prior.lighting.a, uniforms.seedCount)), prior.gradient);
+			}else if(ADAPTIVE_LIGHTMAP && (unlocked & TEXEL_FILLED) != 0u){
+				texel.lighting.a = min(texel.lighting.a, uniforms.seedCount);
 			}
 			//the weight of the sample in the average, see addSample
 			let t = weight / (texel.lighting.a + weight);
@@ -666,8 +687,12 @@ fn addTexelSample(index: u32, sample: Texel, weight: f32, prior: Texel, countMax
 				let luminance = getLuminance(unpackLighting(packed).rgb);
 				atomicStore(&texelExtraBuffer[gradientIndex], packGradient(select(vec3(0.), texel.gradient / luminance, luminance > 0.)));
 			}
-			atomicStore(rg, packed.x);
-			//the count is positive, so this releases the lock
+			var rgFlags = 0u;
+			if(ADAPTIVE_LIGHTMAP){
+				rgFlags = (rgOld & TEXEL_NEAR) | select(0u, TEXEL_NEAR, near);
+			}
+			atomicStore(rg, packed.x | rgFlags);
+			//the count is positive, so this releases the lock. Without TEXEL_FILLED: the texel is traced now
 			atomicStore(ba, packed.y & ~TEXEL_LOCK);
 			result = texel;
 			break;
@@ -769,6 +794,11 @@ one that takes the most. A few of those paths in every workgroup made all of the
 they are together, in workgroups where every thread has them
  */
 var<private> feedRefreshing: bool;
+
+//ADAPTIVE_LIGHTMAP: the paths of getIndirectPathSum whose first ray hits within pathNearDistance, counted in
+//pathNearHits. Set by trace_main, 0 without it: no path is near then
+var<private> pathNearDistance: f32;
+var<private> pathNearHits: u32;
 
 //the frame a feed tile is marked as used in, see markUsed: the previous one, so it is not replaced by another tile for
 //evictFrames, like a tile that is in view
@@ -920,10 +950,17 @@ fn getIndirectPathSum(p: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, seed: vec2<u32>
 	//the texel the path feeds, and what the path lets through from that hit on: col without what is before it
 	var feedTexel = TILE_NONE;
 	var feedCol = vec3(1.);
+	//the ray is the first one of its path, see pathNearHits
+	var firstRay = true;
 
 	loop {
 		let hit = traceRay(ro + rd * MIN_DIST, rd, sunRay);
 		let hitPoint = ro + rd * hit.distance;
+		//a miss is MAX_DIST away
+		if(ADAPTIVE_LIGHTMAP && firstRay && hit.distance < pathNearDistance){
+			pathNearHits++;
+		}
+		firstRay = false;
 		let sky = isSky(hitPoint);
 		//the curtains it passed through, also on the way to the sky or the sun
 		col *= hit.transmission;
@@ -1006,7 +1043,7 @@ fn getIndirectPathSum(p: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, seed: vec2<u32>
 				pathGradients[gradientSlot] += getLightGradient(n, getShadedDirection(n, ns, seed, i, sampleCount)) * getLuminance(col * light);
 			}
 			if(feedTexel != TILE_NONE){
-				addTexelSample(feedTexel, Texel(vec4(feedCol * light, 0.), vec3(0.)), 1., Texel(vec4(0.), vec3(0.)), uniforms.rayFeedPaths, false);
+				addTexelSample(feedTexel, Texel(vec4(feedCol * light, 0.), vec3(0.)), 1., Texel(vec4(0.), vec3(0.)), uniforms.rayFeedPaths, false, false);
 				feedTexel = TILE_NONE;
 			}
 			i += stride;
@@ -1018,6 +1055,7 @@ fn getIndirectPathSum(p: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, seed: vec2<u32>
 			col = vec3(1.);
 			bounce = 0;
 			sunRay = false;
+			firstRay = true;
 		}
 	}
 	return sum;
@@ -1260,6 +1298,24 @@ fn getTexelSampleNumber(texelIndex: u32, countMax: f32) -> i32 {
 	return i32(count / weight);
 }
 
+/*
+ADAPTIVE_LIGHTMAP: the sampleNumber of the paths of a cell that bid on its own texel (claimTexel) but traces for the
+texel levels levels above it, see claim_main: 1 cell per texel of the cell traces, so 4^levels of them in a frame for
+the coarser texel. They are seeded by that texel (getTexelSeed), so its paths walk 1 R2 sequence as those of any texel
+do, and they take consecutive numbers of it by the place of their texel in it: the frame times 4^levels plus that place.
+Seeded by their own texels instead, the coarser texel had the paths of 16 sequences that each started anywhere: about
+white noise, and as it holds as many paths as a finer texel, its noise was twice that of the texels it was filled into,
+in blotches of its size. From the count, as getTexelSampleNumber, the cells of a frame would all take the same number
+and trace the same directions. A texel of a cell that doesn't trace in a frame leaves a gap
+ */
+fn getCoarseSampleNumber(claimTexel: u32, levels: u32) -> i32 {
+	//the texel in its tile, whose side is a multiple of 2^levels: the place in the coarser texel
+	let mask = (1u << levels) - 1u;
+	let t = vec2(claimTexel % TILE_SIZE, (claimTexel / TILE_SIZE) % TILE_SIZE) & vec2(mask);
+	let place = t.x | (t.y << levels);
+	return i32(((u32(uniforms.frame) << (2u * levels)) | place) & 0x7FFFFFFFu);
+}
+
 //getTexelSampleNumber for the sun samples of the visibility of a texel, whose count is in samples
 fn getVisibilitySampleNumber(texelIndex: u32, countMax: f32) -> i32 {
 	let count = loadVisibility(texelIndex).a;
@@ -1269,11 +1325,381 @@ fn getVisibilitySampleNumber(texelIndex: u32, countMax: f32) -> i32 {
 	return i32(count);
 }
 
+/*
+ADAPTIVE_LIGHTMAP: the plane fitted to the indirect light of the texels around one, see fitTexels. Per channel its
+value at the middle texel and its slopes per texel along x and y. finer: the texels are not on it, the finer level is
+needed
+ */
+struct TexelFit {
+	finer : bool,
+	value : vec3<f32>,
+	slopeX : vec3<f32>,
+	slopeY : vec3<f32>,
+}
+
+//fitTexels: below this luminance the rms may be as large as at this luminance. In the dark the noise of the paths is
+//most of the rms as a part of the luminance, there the texels would always be refined, for light that hardly shows
+const ADAPTIVE_LUMINANCE_MIN = .02;
+
+/*
+ADAPTIVE_LIGHTMAP: whether the texels of a level are not enough around the texel of the point of the last
+getCellTexels (in the tile at tileIndex), so the finer level is traced too. A plane is fitted (least squares, per
+channel) to the indirect light of the 3 x 3 texels around it that hold countMin paths: neighbours on the face, so on
+the surface. Where they lie on it, within adaptiveThreshold times scale of their luminance (the rms of what is left over,
+their noise included, the channels weighed as the luminance), the light is a steady gradient: finer texels would show
+what the interpolation of these already does, and the plane says what that is where a neighbour is missing (the edge
+of a face). As a part of the luminance: the resolve tone maps, an error shows as much on a dark wall as on a bright one.
+Fewer than 4 such texels (a sliver of a face) can't tell: finer.
+The adaptive lightmap of MapWorld fits the sky visibility, which is 0 to 1, with an absolute threshold
+ */
+fn fitTexels(level: u32, tileIndex: u32, countMin: f32, scale: f32) -> TexelFit {
+	let texel = vec2<i32>(getTexel(cellSurface, level));
+	let centerTile = vec2<u32>(texel) / TILE_SIZE;
+	let last = getTexelCount(cellSurface, level) - 1;
+	var n = 0.;
+	//the sums of x and y, of xx, yy and xy, and per channel of v, xv, yv and vv
+	var sp = vec2(0.);
+	var spp = vec3(0.);
+	var sv = vec3(0.);
+	var sxv = vec3(0.);
+	var syv = vec3(0.);
+	var svv = vec3(0.);
+	for(var y = -1; y <= 1; y++){
+		for(var x = -1; x <= 1; x++){
+			let t = texel + vec2(x, y);
+			if(any(t < vec2(0)) || any(t > last)){
+				continue;
+			}
+			let neighbour = vec2<u32>(t);
+			let tile = neighbour / TILE_SIZE;
+			var index = tileIndex;
+			if(any(tile != centerTile)){
+				index = find(cellSurface.id, level, tile);
+			}
+			if(index == TILE_NONE){
+				continue;
+			}
+			let l = loadLighting(getTexelIndex(index, neighbour));
+			if(l.a < countMin){
+				continue;
+			}
+			let v = l.rgb;
+			let p = vec2(f32(x), f32(y));
+			n += 1.;
+			sp += p;
+			spp += vec3(p.x * p.x, p.y * p.y, p.x * p.y);
+			sv += v;
+			sxv += p.x * v;
+			syv += p.y * v;
+			svv += v * v;
+		}
+	}
+	var fit: TexelFit;
+	fit.finer = true;
+	if(n < 4.){
+		return fit;
+	}
+	let m = sp / n;
+	let cxx = spp.x - n * m.x * m.x;
+	let cyy = spp.y - n * m.y * m.y;
+	let cxy = spp.z - n * m.x * m.y;
+	let cxv = sxv - m.x * sv;
+	let cyv = syv - m.y * sv;
+	let cvv = svv - sv * sv / n;
+	let det = cxx * cyy - cxy * cxy;
+	//the slopes of the plane, or of a line where the texels are in a row
+	var a = vec3(0.);
+	var b = vec3(0.);
+	var rank = 1.;
+	if(det > 1e-3){
+		a = (cxv * cyy - cyv * cxy) / det;
+		b = (cyv * cxx - cxv * cxy) / det;
+		rank = 3.;
+	}else if(cxx > 1e-3){
+		a = cxv / cxx;
+		rank = 2.;
+	}else if(cyy > 1e-3){
+		b = cyv / cyy;
+		rank = 2.;
+	}
+	let variance = max(cvv - a * cxv - b * cyv, vec3(0.)) / max(n - rank, 1.);
+	let threshold = uniforms.adaptiveThreshold * scale * max(getLuminance(sv / n), ADAPTIVE_LUMINANCE_MIN);
+	fit.finer = getLuminance(variance) > threshold * threshold;
+	fit.value = sv / n - a * m.x - b * m.y;
+	fit.slopeX = a;
+	fit.slopeY = b;
+	return fit;
+}
+
+//fillTexel: the weight of a coarser texel falls to 0 at this distance (in coarser texels) from the texel that is filled
+const FILL_RADIUS = 2.;
+
+/*
+ADAPTIVE_LIGHTMAP: the texel at index (of the point of the last getCellTexels, at level) gets the indirect light of a
+coarser level, which is a steady gradient there (fitTexels): as a full texel, so no cell traces for it and the resolve
+reads it as any other. TEXEL_FILLED tells it from a traced one, see getAdaptiveLevel.
+The light is that of a plane fitted to the 4 x 4 texels of the coarser level around its center that hold countMin
+paths, the near ones weighing more ((1 - d2 / FILL_RADIUS2)2, which is 0 at the ones that come in or drop out from 1
+texel to the next: no steps). The coarser texels hold as many paths as a texel of this level would, over 4 or 16 times
+the area: interpolated between the nearest 4 their noise showed as soft blotches the size of a coarser texel. The plane
+is of about 3 times the paths, and of the gradient, so it still runs on to the edge of a face where the texels are on
+1 side only: within the range of the texels though, a plane through a few of them would carry their noise further out.
+The gradient of DIRECTIONAL_LIGHTMAP is the mean of theirs with the same weights.
+The count: accumulationMax when the light doesn't change (steady), the texel is resolved. Else the mean of those of
+the coarser texels: it is filled again every frame, and the resolve weighs it as it would a traced texel of the level
+ */
+fn fillTexel(index: u32, level: u32, coarser: u32, fit: TexelFit, countMin: f32, steady: bool) {
+	let texel = getTexel(cellSurface, level);
+	//the center of the texel on the face, in texels of the coarser level
+	let center = (vec2<f32>(texel) + .5) * getTexelSize(level) / getTexelSize(coarser);
+	let q = center - .5;
+	let f = fract(q);
+	let texel0 = vec2<i32>(floor(q));
+	let last = getTexelCount(cellSurface, coarser) - 1;
+	//the weighted sums of the fit, as fitTexels has them, the range of the values, and the sums of the gradient and of
+	//the luminance it is relative to, and of the counts
+	var n = 0.;
+	var sp = vec2(0.);
+	var spp = vec3(0.);
+	var sv = vec3(0.);
+	var sxv = vec3(0.);
+	var syv = vec3(0.);
+	var low = vec3(1e30);
+	var high = vec3(0.);
+	var gradient = vec3(0.);
+	var luminance = 0.;
+	var count = 0.;
+	var lastTile = vec2(0xFFFFFFFFu);
+	var lastIndex = TILE_NONE;
+	for(var y = -1; y <= 2; y++){
+		for(var x = -1; x <= 2; x++){
+			let t = texel0 + vec2(x, y);
+			if(any(t < vec2(0)) || any(t > last)){
+				continue;
+			}
+			//from the center of the texel that is filled to the center of this one
+			let p = vec2(f32(x), f32(y)) - f;
+			let falloff = max(1. - dot(p, p) / (FILL_RADIUS * FILL_RADIUS), 0.);
+			let w = falloff * falloff;
+			if(w <= 0.){
+				continue;
+			}
+			let tile = vec2<u32>(t) / TILE_SIZE;
+			if(any(tile != lastTile)){
+				lastIndex = find(cellSurface.id, coarser, tile);
+				lastTile = tile;
+			}
+			if(lastIndex == TILE_NONE){
+				continue;
+			}
+			let coarseIndex = getTexelIndex(lastIndex, vec2<u32>(t));
+			let l = loadLighting(coarseIndex);
+			if(l.a < countMin){
+				continue;
+			}
+			let v = l.rgb;
+			n += w;
+			sp += w * p;
+			spp += w * vec3(p.x * p.x, p.y * p.y, p.x * p.y);
+			sv += w * v;
+			sxv += w * p.x * v;
+			syv += w * p.y * v;
+			low = min(low, v);
+			high = max(high, v);
+			count += w * l.a;
+			if(DIRECTIONAL_LIGHTMAP){
+				let lum = getLuminance(v);
+				gradient += w * unpackGradient(atomicLoad(&texelExtraBuffer[getTexelExtraIndex(coarseIndex) + 1u])) * lum;
+				luminance += w * lum;
+			}
+		}
+	}
+	if(n < 1e-3){
+		//none: the texel of the point at the coarser level is one of them and held them, so not expected. Nothing to fill
+		//from, the texel stays as it is
+		return;
+	}
+	let m = sp / n;
+	let cxx = spp.x - n * m.x * m.x;
+	let cyy = spp.y - n * m.y * m.y;
+	let cxy = spp.z - n * m.x * m.y;
+	let cxv = sxv - m.x * sv;
+	let cyv = syv - m.y * sv;
+	let det = cxx * cyy - cxy * cxy;
+	//the slopes of the plane, or of a line where the texels are in a row, as fitTexels
+	var sx = vec3(0.);
+	var sy = vec3(0.);
+	if(det > .01 * n * n){
+		sx = (cxv * cyy - cyv * cxy) / det;
+		sy = (cyv * cxx - cxv * cxy) / det;
+	}else if(cxx > .05 * n){
+		sx = cxv / cxx;
+	}else if(cyy > .05 * n){
+		sy = cyv / cyy;
+	}
+	//at the texel that is filled, where p is 0
+	let value = clamp(sv / n - sx * m.x - sy * m.y, low, high);
+	let filledCount = select(min(count / n, uniforms.accumulationMax), uniforms.accumulationMax, steady);
+	let packed = packLighting(vec4(value, filledCount));
+	let rg = &lightingBuffer[index * 2u];
+	atomicStore(rg, packed.x | (atomicLoad(rg) & TEXEL_NEAR));
+	atomicStore(&lightingBuffer[index * 2u + 1u], packed.y | TEXEL_FILLED);
+	if(DIRECTIONAL_LIGHTMAP){
+		atomicStore(&texelExtraBuffer[getTexelExtraIndex(index) + 1u], packGradient(select(vec3(0.), gradient / luminance, luminance > 0.)));
+	}
+}
+
+//ADAPTIVE_LIGHTMAP: the texel has paths of its own, it is not empty or filled (see fillTexel)
+fn isTexelTraced(index: u32) -> bool {
+	let ba = atomicLoad(&lightingBuffer[index * 2u + 1u]);
+	return (ba & TEXEL_FILLED) == 0u && unpack2x16float(ba & ~TEXEL_LOCK).y > 0.;
+}
+
+//ADAPTIVE_LIGHTMAP: paths of the texel hit something near, see TEXEL_NEAR
+fn isTexelNear(index: u32) -> bool {
+	return (atomicLoad(&lightingBuffer[index * 2u]) & TEXEL_NEAR) != 0u;
+}
+
+//getAdaptiveLevel: the texels of a level are full from this part of the paths they hold at most, and the ones that
+//hold this part of it count in fitTexels (a rounded f16, or a count that was capped by a cell of another level)
+const ADAPTIVE_FULL = .99;
+const ADAPTIVE_FIT = .5;
+//and a texel that holds this part of it is already refined when it is ADAPTIVE_EARLY_SCALE times further off a
+//gradient than allowed: its noise is twice that of a full one
+const ADAPTIVE_EARLY = .25;
+const ADAPTIVE_EARLY_SCALE = 3.;
+//a level that is refined stays so until its texels are this part of adaptiveThreshold off a gradient, see getAdaptiveLevel
+const ADAPTIVE_KEEP = .5;
+
+/*
+ADAPTIVE_LIGHTMAP: the level its paths go to, of a cell whose texel takes samples, as an index of its texels (see
+getCellTexels): 0 is the texel of the cell. fill: the texels of the levels below it are filled from it (fillTexel),
+with fit and the paths a texel there holds at least to count (fitMin)
+ */
+struct AdaptiveLevel {
+	level : u32,
+	fill : bool,
+	fit : TexelFit,
+	fitMin : f32,
+}
+
+/*
+ADAPTIVE_LIGHTMAP: which of its texels the paths of a cell go to, see AdaptiveLevel. The coarsest level first: its
+texel takes the paths until it is full, then the next finer level, but only where that is needed, and so on down to the
+texel of the cell. Where it is not, the texels below it get no paths, they are filled from that level (fillTexel) and
+the resolve reads them as any other. A finer level is needed where
+-the full texels of the level are not a steady gradient (fitTexels), or
+-something is near: adaptiveNearRays of the paths of a cell hit within adaptiveNear texels of the level (see
+ trace_main), which marks the texel they were traced for (TEXEL_NEAR), for good. Light changes over about the distance
+ to what blocks or bounces it, so there it can change inside a texel, which the texels around it can't show: the dark
+ line in a corner, where a column stands on the floor. The texel of the cell keeps it for when it is a coarser texel
+ of a cell: after the camera comes closer the levels of before are full, and without the mark the new finer one was
+ filled from them where a fresh lightmap traced it.
+A texel with a quarter of its paths that is far off a gradient already doesn't wait to be full: the finer level starts,
+and fills it as its ancestor.
+With hysteresis: a finer texel that holds traced paths (not a filled one) is refined, and stays so until the fit is
+within ADAPTIVE_KEEP of the threshold, then it is filled again. The fit of texels with noise is a new draw whenever they
+take a sample: while the light changes every frame. Without it the first draw over the threshold refined a level for
+good, and in time most texels of the view: while the sun turned the update traced 7% fewer paths than without
+ADAPTIVE_LIGHTMAP (Sponza, the start view, 1080p, high), with the hysteresis 14% fewer.
+The levels above the one that gets the paths get the sample too (addIndirectSamples), the ones below it don't.
+The indirect light of most of a scene is a steady gradient: across a wall or a floor it changes slowly, a texel of 8
+pixels says nothing there that one of 32 doesn't. The paths are most of the cost of the lightmap.
+Not for the visibility of the sun, which has its own finer texels where it varies (getFineTexels), and costs far less
+ */
+fn getAdaptiveLevel(point: CellPoint, indices: array<u32, CELL_LEVELS_MAX>, levels: u32) -> AdaptiveLevel {
+	var result: AdaptiveLevel;
+	result.level = 0u;
+	result.fill = false;
+	for(var k = i32(levels); k >= 1; k--){
+		let index = indices[k];
+		if(index == TILE_NONE || isTexelNear(index)){
+			//no room for its tile, or something is near: the finer level
+			continue;
+		}
+		let finer = indices[k - 1];
+		let refined = finer != TILE_NONE && isTexelTraced(finer);
+		//the paths it holds at most as the texel the cell bids on, see getCountMax: accumulationMax, or fewer while the
+		//light changes
+		let full = getCountMax(point, false, u32(k)).count;
+		let count = loadLighting(index).a;
+		let level = cellLevel + u32(k);
+		let tileIndex = index / (TILE_SIZE * TILE_SIZE);
+		if(count < full * ADAPTIVE_FULL){
+			//it can't tell yet
+			if(refined || (count >= full * ADAPTIVE_EARLY && fitTexels(level, tileIndex, full * ADAPTIVE_EARLY, ADAPTIVE_EARLY_SCALE).finer)){
+				continue;
+			}
+			result.level = u32(k);
+			return result;
+		}
+		let fit = fitTexels(level, tileIndex, full * ADAPTIVE_FIT, select(1., ADAPTIVE_KEEP, refined));
+		if(fit.finer){
+			continue;
+		}
+		result.level = u32(k);
+		result.fill = true;
+		result.fit = fit;
+		result.fitMin = full * ADAPTIVE_FIT;
+		return result;
+	}
+	return result;
+}
+
+/*
+ADAPTIVE_LIGHTMAP: the texels of the cell below the level of choice are filled from it (fillTexel), each by the
+first cell in it of the frame: the one whose stamp of its claim goes in (see stampClaim), which is also when it was
+last sampled for resetStaleTexel. steady: the light doesn't change, a texel that is full already stays. Else every
+frame: the level of choice follows the light, and the texels filled from it with it
+ */
+fn fillTexels(indices: array<u32, CELL_LEVELS_MAX>, choice: AdaptiveLevel, steady: bool) {
+	for(var j = i32(choice.level) - 1; j >= 0; j--){
+		let index = indices[j];
+		if(index == TILE_NONE){
+			continue;
+		}
+		if(steady && loadLighting(index).a >= uniforms.accumulationMax){
+			continue;
+		}
+		if(!stampClaim(index, CLAIM_INDIRECT)){
+			continue;
+		}
+		fillTexel(index, cellLevel + u32(j), cellLevel + choice.level, choice.fit, choice.fitMin, steady);
+	}
+}
+
 //the lists of traceCells, see getCellSlot and getListSlot
 const CELLS_PATHS = 0u;
 const CELLS_VISIBILITY = 1u;
 const CELL_VISIBILITY_TEXEL = 2u;
 const CELL_INDIRECT_TEXEL = 3u;
+//per cell the texel its paths go to, which with ADAPTIVE_LIGHTMAP can be one of a coarser level than the one it bids
+//on, see getTraceSlot
+const CELL_TRACE_TEXEL = 4u;
+
+//the texel the paths of a cell go to (see getAdaptiveLevel), from claim_main to trace_main: the texel index, its level
+//as an index of the texels of the cell (getCellTexels) and the level of the texel the cell bid on, the same or 0
+struct TraceTexel {
+	texel : u32,
+	level : u32,
+	claimLevel : u32,
+}
+
+//the bits of the slot of a TraceTexel in traceCells above the texel index (less than 2^26, see VISIBILITY_FINE): the
+//level, and that the cell bid on the texel of that level instead of its own
+const TRACE_LEVEL_SHIFT = 26u;
+const TRACE_LEVEL_MASK = 7u;
+const TRACE_CLAIM_LEVEL = 0x20000000u;
+const TRACE_TEXEL_MASK = 0x3FFFFFFu;
+
+fn packTraceTexel(t: TraceTexel) -> u32 {
+	return t.texel | (t.level << TRACE_LEVEL_SHIFT) | select(0u, TRACE_CLAIM_LEVEL, t.claimLevel != 0u);
+}
+
+fn unpackTraceTexel(v: u32) -> TraceTexel {
+	let level = (v >> TRACE_LEVEL_SHIFT) & TRACE_LEVEL_MASK;
+	return TraceTexel(v & TRACE_TEXEL_MASK, level, select(0u, level, (v & TRACE_CLAIM_LEVEL) != 0u));
+}
 
 //the cells of the dispatch of claim_main along x and y, see VirtualLightmap.update
 fn getCellCount() -> vec2<u32> {
@@ -1396,14 +1822,16 @@ fn bid(claimIndex: u32, key: u32) {
 	}
 }
 
-//the claim of a kind of a texel gets the frame it is sampled in, see claim_main
-fn stampClaim(index: u32, kind: u32) {
+//the claim of a kind of a texel gets the frame it is sampled in, see claim_main. True when this call put it there: the
+//first of the frame (see fillTexels), but for a spurious failure of the exchange
+fn stampClaim(index: u32, kind: u32) -> bool {
 	let stamp = (u32(uniforms.frame) & CLAIM_FRAME_MASK) << CLAIM_FRAME_SHIFT;
 	let claim = &claimBuffer[getClaimIndex(index, kind)];
 	let old = atomicLoad(claim);
 	if((old >> CLAIM_FRAME_SHIFT) != (stamp >> CLAIM_FRAME_SHIFT)){
-		atomicCompareExchangeWeak(claim, old, stamp);
+		return atomicCompareExchangeWeak(claim, old, stamp).exchanged;
 	}
+	return false;
 }
 
 //stampClaim for the texels first to last of indices
@@ -1483,7 +1911,7 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 			}
 		}
 	}
-	let countMax = getCountMax(point, refined);
+	let countMax = getCountMax(point, refined, 0u);
 	let key = getClaimKey(cellID);
 
 	//not when it is resolved and not held below its maximum by the sun or a dragged model. The tiles were still marked as
@@ -1501,9 +1929,40 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 	//the same texel, so the same cell wins both when it bids on both: that cell traces the visibility with the paths,
 	//visibility_main only traces the cells whose visibility is refined or whose indirect light is resolved
 	if(texel != TILE_NONE && (countMax.levels || loadLighting(texel).a < uniforms.accumulationMax)){
-		traceCells[indirectSlot] = texel;
-		stampClaims(indices, 1u, levels, CLAIM_INDIRECT);
-		bid(getClaimIndex(texel, CLAIM_INDIRECT), key);
+		//the texel the paths go to, and the level of the one the cell bids on
+		var trace = TraceTexel(texel, 0u, 0u);
+		var traces = true;
+		if(ADAPTIVE_LIGHTMAP){
+			/*
+			The paths go to the level of getAdaptiveLevel. The cell bids on its own texel whatever level that is: 1 cell
+			per such texel traces, so a coarser texel gets the paths of all the cells in it in a frame, from all over it,
+			as it does as an ancestor. With the bid on the coarser texel itself it got 1 sample per frame, and a level
+			took as many frames to fill as the texel of the cell.
+			Where the texels below the level are filled from it: once, and then the texel of the cell is resolved, while
+			the light doesn't change. Else the level keeps taking paths to follow the light, and the cells bid on its texel:
+			it gets the sample of 1 cell per frame and holds as many frames of light as any texel (see getCountMax), with
+			4 to 16 times fewer paths than the texels below it took. Filled every frame
+			 */
+			let choice = getAdaptiveLevel(point, indices, levels);
+			if(choice.fill){
+				fillTexels(indices, choice, !countMax.levels);
+				traces = countMax.levels;
+				trace.claimLevel = choice.level;
+			}
+			trace.level = choice.level;
+			trace.texel = indices[choice.level];
+		}
+		if(traces){
+			let claimTexel = indices[trace.claimLevel];
+			traceCells[indirectSlot] = claimTexel;
+			//only with ADAPTIVE_LIGHTMAP: without it traceCells has no room for it, and the paths go to the texel of the bid
+			if(ADAPTIVE_LIGHTMAP){
+				traceCells[getCellSlot(CELL_TRACE_TEXEL, cellID)] = packTraceTexel(trace);
+			}
+			//the texels the sample goes to but the one of the bid, which gets the frame of the bid
+			stampClaims(indices, select(trace.level, trace.level + 1u, trace.level == trace.claimLevel), levels, CLAIM_INDIRECT);
+			bid(getClaimIndex(claimTexel, CLAIM_INDIRECT), key);
+		}
 	}
 }
 
@@ -1631,18 +2090,21 @@ texel gets the samples of the finer texels below it, which all count: see addTex
 From coarse to fine: the coarser texels cover more pixels, so they converge faster. A new texel starts from the lighting
 of the coarser one, as seedCount paths, instead of from its first noisy sample. The resolve uses them as the prior of
 the finer ones. The coarser levels are also what is shown when the surface gets further away, so nothing has to be
-copied to half the resolution
+copied to half the resolution.
+first: the finest level that gets the sample, 0 but with ADAPTIVE_LIGHTMAP (see getAdaptiveLevel). claimLevel: the
+level of the texel the cell bid on, which countMax.count is of (see getCountMax). near: the texel of first gets
+TEXEL_NEAR, see getAdaptiveLevel
  */
-fn addIndirectSamples(indices: array<u32, CELL_LEVELS_MAX>, sample: Texel, countMax: CountMax) {
+fn addIndirectSamples(indices: array<u32, CELL_LEVELS_MAX>, sample: Texel, countMax: CountMax, first: u32, claimLevel: u32, near: bool) {
 	let levels = min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX);
 	var prior = Texel(vec4(0.), vec3(0.));
-	for(var i = i32(levels); i >= 0; i--){
+	for(var i = i32(levels); i >= i32(first); i--){
 		let index = indices[i];
 		if(index == TILE_NONE){
 			continue;
 		}
-		let levelCountMax = getLevelCountMax(countMax.count, countMax.levels, i, CHANGING_COUNT_MAX);
-		prior = addTexelSample(index, sample, f32(uniforms.sampleCount), prior, levelCountMax, DIRECTIONAL_LIGHTMAP);
+		let levelCountMax = getLevelCountMax(countMax.count, countMax.levels, i - i32(claimLevel), CHANGING_COUNT_MAX);
+		prior = addTexelSample(index, sample, f32(uniforms.sampleCount), prior, levelCountMax, DIRECTIONAL_LIGHTMAP, near && i == i32(first));
 	}
 }
 
@@ -1754,7 +2216,7 @@ fn getLaneTexels(cellID: vec2<u32>, lane: u32, lanes: u32) -> LaneTexels {
 			}
 		}
 	}
-	result.countMax = getCountMax(result.point, true);
+	result.countMax = getCountMax(result.point, true, 0u);
 	if(!result.countMax.directLevels && loadVisibility(finest).a >= uniforms.directAccumulationMax){
 		return result;
 	}
@@ -1805,6 +2267,8 @@ fn addLaneSample(t: LaneTexels, sun: vec3<f32>, salt: u32) {
 
 //the paths of a cell summed per thread, see trace_main
 var<workgroup> pathSums: array<vec3<f32>, TRACE_GROUP_SIZE>;
+//the paths of a thread whose first ray hit something near, with ADAPTIVE_LIGHTMAP: see pathNearHits
+var<workgroup> nearSums: array<u32, NEAR_SUM_COUNT>;
 //the sun sample of a thread, see trace_main and visibility_main
 var<workgroup> sunSamples: array<vec3<f32>, TRACE_GROUP_SIZE>;
 //the gradients of the paths of a thread, with DIRECTIONAL_LIGHTMAP: see getIndirectPathSum
@@ -1862,6 +2326,10 @@ fn trace_main(
 	//or where a dragged model changes it. Before the paths, for getTexelSampleNumber
 	var cellCountMax: CountMax;
 	var visibilityBid = VisibilityBid(TILE_NONE, false);
+	//the texel the paths go to, see getAdaptiveLevel
+	var trace = TraceTexel(TILE_NONE, 0u, 0u);
+	pathNearDistance = 0.;
+	pathNearHits = 0u;
 	if(hasCell){
 		let cellID = point.coord / CELL_SIZE;
 		visibilityBid = getVisibilityBid(cellID);
@@ -1869,14 +2337,25 @@ fn trace_main(
 		if(visibilityBid.refined){
 			visibilityBid = VisibilityBid(TILE_NONE, false);
 		}
-		cellCountMax = getCountMax(point, false);
-		let visibilityTexel = visibilityBid.texel;
 		let indirectTexel = traceCells[getCellSlot(CELL_INDIRECT_TEXEL, cellID)];
-		sampleNumber = getTexelSampleNumber(indirectTexel, cellCountMax.count);
+		trace = TraceTexel(indirectTexel, 0u, 0u);
+		if(ADAPTIVE_LIGHTMAP){
+			trace = unpackTraceTexel(traceCells[getCellSlot(CELL_TRACE_TEXEL, cellID)]);
+		}
+		cellCountMax = getCountMax(point, false, trace.claimLevel);
+		let visibilityTexel = visibilityBid.texel;
+		let traceCountMax = getLevelCountMax(cellCountMax.count, cellCountMax.levels, i32(trace.level) - i32(trace.claimLevel), CHANGING_COUNT_MAX);
+		sampleNumber = getTexelSampleNumber(trace.texel, traceCountMax);
+		if(trace.level > trace.claimLevel){
+			sampleNumber = getCoarseSampleNumber(indirectTexel, trace.level - trace.claimLevel);
+		}
+		if(ADAPTIVE_LIGHTMAP){
+			pathNearDistance = uniforms.adaptiveNear * getTexelSize(u32(getLevel(point.worldPosition, point.n)) + getIndirectOffset() + trace.level);
+		}
 		let group = GlobalInvocationID.x / TRACE_GROUP_SIZE;
 		feedRefreshing = f32(tileHash(group ^ tileHash(u32(uniforms.frame))) >> 8u) / 16777216. < uniforms.feedRefresh;
 		let ns = select(point.shadingNormal, point.n, DIRECTIONAL_LIGHTMAP);
-		sum = getIndirectPathSum(point.worldPosition, point.n, ns, getTexelSeed(indirectTexel), lane, lanes, uniforms.sampleCount, localIndex);
+		sum = getIndirectPathSum(point.worldPosition, point.n, ns, getTexelSeed(trace.texel), lane, lanes, uniforms.sampleCount, localIndex);
 		if(visibilityTexel != TILE_NONE){
 			sampleNumber = getVisibilitySampleNumber(visibilityTexel, cellCountMax.direct);
 			sun = getSeededSunVisibility(point.worldPosition, point.n, getTexelSeed(visibilityTexel), lane, lanes);
@@ -1884,6 +2363,9 @@ fn trace_main(
 	}
 	pathSums[localIndex] = sum;
 	sunSamples[localIndex] = sun;
+	if(ADAPTIVE_LIGHTMAP){
+		nearSums[localIndex] = pathNearHits;
+	}
 	workgroupBarrier();
 	if(!hasCell || lane != 0u){
 		return;
@@ -1891,9 +2373,13 @@ fn trace_main(
 	var indirect = vec3(0.);
 	var visibility = vec3(0.);
 	var indirectGradient = vec3(0.);
+	var nearHits = 0u;
 	for(var i = 0u; i < lanes; i++){
 		indirect += pathSums[localIndex + i];
 		visibility += sunSamples[localIndex + i];
+		if(ADAPTIVE_LIGHTMAP){
+			nearHits += nearSums[localIndex + i];
+		}
 		if(DIRECTIONAL_LIGHTMAP){
 			indirectGradient += pathGradients[localIndex + i];
 		}
@@ -1904,7 +2390,10 @@ fn trace_main(
 		sample.gradient = indirectGradient / sampleCount;
 	}
 	let indices = getCellTexels(point, false, getCellLevels());
-	addIndirectSamples(indices, sample, cellCountMax);
+	//something is near: the texel the paths went to gets the mark, its finer level is traced from now on (see
+	//getAdaptiveLevel). 0 near hits without ADAPTIVE_LIGHTMAP
+	let near = nearHits >= uniforms.adaptiveNearRays && nearHits > 0u;
+	addIndirectSamples(indices, sample, cellCountMax, trace.level, trace.claimLevel, near);
 	if(visibilityBid.texel != TILE_NONE){
 		addVisibilitySamples(indices, visibility / f32(lanes), cellCountMax, getFineTexels(false));
 	}
@@ -1935,7 +2424,7 @@ fn visibility_main(
 	var visibilityBid = VisibilityBid(TILE_NONE, false);
 	if(hasCell){
 		visibilityBid = getVisibilityBid(point.coord / CELL_SIZE);
-		cellCountMax = getCountMax(point, visibilityBid.refined);
+		cellCountMax = getCountMax(point, visibilityBid.refined, 0u);
 		sampleNumber = getVisibilitySampleNumber(visibilityBid.texel, getBidDirect(cellCountMax, visibilityBid.refined));
 	}
 	//the lane sample of a refined cell, see LaneTexels
@@ -2011,8 +2500,14 @@ fn refresh_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 	let count = select(uniforms.refreshCount, uniforms.refreshCountIdle, lighting.a <= uniforms.refreshCount);
 	if(lighting.a > count){
 		lighting.a = count;
-		//the count is in the second word
-		atomicStore(&lightingBuffer[index * 2u + 1u], packLighting(lighting).y);
+		//the count is in the second word. A filled texel stays one (see fillTexel): it is filled again once the level it
+		//is filled from holds accumulationMax again
+		let ba = &lightingBuffer[index * 2u + 1u];
+		var flags = 0u;
+		if(ADAPTIVE_LIGHTMAP){
+			flags = atomicLoad(ba) & TEXEL_FILLED;
+		}
+		atomicStore(ba, packLighting(lighting).y | flags);
 	}
 	capVisibility(index, max(uniforms.refreshVisibilityCount, 1.));
 }

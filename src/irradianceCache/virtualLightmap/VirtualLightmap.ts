@@ -80,6 +80,10 @@ export enum VirtualLightmapView {
   //the lightmap itself instead of the scene, as a square with black borders next to it. It doesn't move with the
   //camera, so it gets no TAA pass, see usesTAAPass in IrradianceCacheDraw
   LIGHTMAP,
+  //over FULL: where the adaptive update filled the indirect texel of the pixel from a coarser level, green from 2
+  //levels above, yellow from 1, and red where it is traced because its paths hit something near. See getAdaptiveColor
+  //in resolveVirtualLightmap.wgsl
+  ADAPTIVE,
 }
 
 /*
@@ -128,8 +132,11 @@ export default class VirtualLightmap {
   //per texel the highest bids of this frame, of its visibility and of its indirect light
   private claimBuffer!: GPUBuffer;
   //the cells that trace paths this frame, the ones that trace only visibility, and per screen cell the 2 texels it bids
-  //on (from the claim pass to the select pass): 4 slots per screen cell. Grows with the resolution
+  //on (from the claim pass to the select pass), and with adaptive the one its paths go to: 4 or 5 slots per screen
+  //cell. Grows with the resolution
   private traceCellsBuffer: GPUBuffer | null = null;
+  //the words per cell traceCellsBuffer was made with
+  private traceCellsWords = 0;
   //the workgroups of the trace pass and the cell count, written by the select pass. Then the cells that wanted to trace,
   //of the even and of the odd frames, the tile slots in use, and the cell count and the workgroups of the visibility
   //pass: see traceArgs in updateVirtualLightmap.wgsl. An evicted tile is replaced, so only the inserts in empty slots count
@@ -159,6 +166,9 @@ export default class VirtualLightmap {
   //the DIRECTIONAL_LIGHTMAP of the shaders, see directionalParam
   private directional = true;
   private directionalParam!: ParamBool;
+  //the ADAPTIVE_LIGHTMAP of the shaders, see adaptiveParam
+  private adaptive = false;
+  private adaptiveParam!: ParamBool;
   private evictFrames!: ParamFloat;
   private evictDistance!: ParamFloat;
   //the frames a tile is unused at least before it can go, however far the camera went. See getEvictFrames
@@ -404,6 +414,28 @@ export default class VirtualLightmap {
     pgUpdate.addParamFloat('feedRefresh', 1 / 16, 0, 1, params2);
     //coarser levels that accumulate the samples too. The resolve needs 2 to blend between levels
     pgUpdate.addParamInt('ancestorLevels', 2, 0, 4, params2);
+    //the paths of a cell go to the coarsest of its ancestorLevels first, and to a finer level only where that adds
+    //something: where the indirect light of the coarser texels is not a steady gradient (adaptiveThreshold), or where
+    //something is near (adaptiveNear). Elsewhere the finer texels are filled from the coarser level, so the resolve is
+    //as before. The tiles are the same. Fewer paths where the light is smooth: while the light changes the coarser
+    //level takes the paths of 1 cell per frame instead of the texels below it. Not for the visibility of the sun.
+    //A constant of the shaders, not a uniform: off they compile without its code, and traceCells has no room for it,
+    //so it costs nothing then. A change compiles the shaders again and starts the lightmap over, see update. See
+    //getAdaptiveLevel in updateVirtualLightmap.wgsl.
+    //Off: in Sponza (1080p, high) it is no better than fewer paths. With the day cycle the lightmap took 6.5% less GPU
+    //time (10.6 instead of 11.3 ms), but traceSamplesMax 900 instead of 2048 traces as few paths with less flicker; to
+    //converge it took 17% fewer paths at the start view for a third more error, accumulationMax 1536 takes as few for
+    //as much error. Most surfaces of Sponza have something within 2 texels (adaptiveNear), and the noise of the paths
+    //is most of what fitTexels sees in the dark. The sky visibility of MapWorld, where it came from, has neither
+    const resetParams = { ...params2, callback: () => { this.reset = true; } };
+    this.adaptiveParam = pgUpdate.addParamBool('adaptive', this.adaptive);
+    //the rms the indirect light of the coarser texels may be off a plane through them, as a part of its luminance (their
+    //noise in it), before the finer level is traced. See fitTexels in updateVirtualLightmap.wgsl
+    pgUpdate.addParamFloat('adaptiveThreshold', .05, .005, .5, resetParams);
+    //and the finer level is traced where adaptiveNearRays of the sampleCount paths of a cell hit something within
+    //adaptiveNear texels of the level: the light changes within a texel there, in a corner or under a ledge
+    pgUpdate.addParamFloat('adaptiveNear', 2, 0, 8, resetParams);
+    pgUpdate.addParamInt('adaptiveNearRays', 2, 1, 64, resetParams);
     //the paths of the coarser lighting a new texel starts with, instead of starting from its first noisy sample
     pgUpdate.addParamFloat('seedCount', 32, 0, 512, params2);
     //the frames a tile has to be unused before another tile can take its place: when the lightmap has no room left, or
@@ -489,6 +521,12 @@ export default class VirtualLightmap {
       this.size = size;
       this.createLightmapBuffers();
     }
+    if(this.adaptiveParam.value != this.adaptive){
+      this.adaptive = this.adaptiveParam.value;
+      [...this.updateShaders, this.resolveMaterial].forEach(s => s.setConstant('ADAPTIVE_LIGHTMAP', this.adaptive));
+      this.updateShaders.forEach(s => s.setConstant('NEAR_SUM_COUNT', this.adaptive ? this.workGroupSizeX * this.workGroupSizeY : 1));
+      this.reset = true;
+    }
     if(this.directionalParam.value != this.directional){
       this.directional = this.directionalParam.value;
       [...this.updateShaders, this.resolveMaterial].forEach(s => s.setConstant('DIRECTIONAL_LIGHTMAP', this.directional));
@@ -523,9 +561,13 @@ export default class VirtualLightmap {
     const countX = Math.ceil(gBuffer.width / (this.workGroupSizeX * this.cellSize));
     const countY = Math.ceil(gBuffer.height / (this.workGroupSizeY * this.cellSize));
     const cellCount = countX * this.workGroupSizeX * countY * this.workGroupSizeY;
-    if(!this.traceCellsBuffer || this.traceCellsBuffer.size < cellCount * 16){
+    //4 words per cell, 5 with adaptive, see traceCells in updateVirtualLightmap.wgsl. Made again when adaptive changes,
+    //so it is smaller again when it goes off
+    const traceCellsWords = this.adaptive ? 5 : 4;
+    if(!this.traceCellsBuffer || this.traceCellsBuffer.size < cellCount * traceCellsWords * 4 || traceCellsWords != this.traceCellsWords){
+      this.traceCellsWords = traceCellsWords;
       this.traceCellsBuffer?.destroy();
-      this.traceCellsBuffer = this.renderer.createBuffer(cellCount * 16, GPUBufferUsage.STORAGE);
+      this.traceCellsBuffer = this.renderer.createBuffer(cellCount * traceCellsWords * 4, GPUBufferUsage.STORAGE);
       this.updateShaders.forEach(s => s.setBuffer('traceCells', this.traceCellsBuffer!));
     }
 

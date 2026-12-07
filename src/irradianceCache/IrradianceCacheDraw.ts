@@ -32,6 +32,7 @@ enum DrawMode {
   LEVELS,
   CONVERGING,
   FINE_VISIBILITY,
+  ADAPTIVE,
   HOLES,
   FEED_TILES,
   LIGHTMAP,
@@ -47,7 +48,7 @@ enum DrawMode {
 
 //the options of the drawMode param, in the order of DrawMode
 const DRAW_MODE_NAMES = ['virtualLightmap', 'indirect', 'direct', 'lighting', 'sunVisibility', 'tiles', 'levels', 'converging',
-  'fineVisibility', 'holes', 'feedTiles', 'lightmap', 'groundTruth', 'albedo', 'normal', 'shadingNormal', 'modelID', 'triangleIndex'];
+  'fineVisibility', 'adaptive', 'holes', 'feedTiles', 'lightmap', 'groundTruth', 'albedo', 'normal', 'shadingNormal', 'modelID', 'triangleIndex'];
 
 //the view of the virtual lightmap per draw mode, the other draw modes don't draw it
 const LIGHTMAP_VIEWS: Partial<Record<DrawMode, VirtualLightmapView>> = {
@@ -60,6 +61,7 @@ const LIGHTMAP_VIEWS: Partial<Record<DrawMode, VirtualLightmapView>> = {
   [DrawMode.LEVELS]: VirtualLightmapView.LEVELS,
   [DrawMode.CONVERGING]: VirtualLightmapView.CONVERGING,
   [DrawMode.FINE_VISIBILITY]: VirtualLightmapView.FINE_VISIBILITY,
+  [DrawMode.ADAPTIVE]: VirtualLightmapView.ADAPTIVE,
   [DrawMode.HOLES]: VirtualLightmapView.HOLES,
   [DrawMode.FEED_TILES]: VirtualLightmapView.FEED_TILES,
   [DrawMode.LIGHTMAP]: VirtualLightmapView.LIGHTMAP,

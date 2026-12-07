@@ -14,6 +14,10 @@ override TILE_SIZE: u32;
 //maps only show in the indirect light as far as the texels resolve them. The sun light gets them per pixel either way:
 //a texel holds the visibility of the sun, the resolve takes the cosine of the shading normal
 override DIRECTIONAL_LIGHTMAP: bool = true;
+//true: the paths of a cell go to the coarsest of its indirect texels first, and to a finer one only where that adds
+//something, see getAdaptiveLevel in updateVirtualLightmap.wgsl. A constant and not a uniform, so without it the shaders
+//compile as they did before it, without its code: it costs nothing when it is off. See VirtualLightmap.adaptiveParam
+override ADAPTIVE_LIGHTMAP: bool = false;
 
 //no tile: not found, or the probe sequence is full of tiles that are in use
 const TILE_NONE = 0xFFFFFFFFu;
@@ -169,12 +173,32 @@ fn getTexelIndex(tileIndex: u32, texel: vec2<u32>) -> u32 {
 	return (tileIndex * TILE_SIZE + t.y) * TILE_SIZE + t.x;
 }
 
-//the running average of the lighting (rgb) and the sample count it holds (a), as 4 x f16
+/*
+2 flags of a texel of the adaptive lightmap (ADAPTIVE_LIGHTMAP) in the words of its
+lighting: the sign bits of red and blue, which the lighting never needs. The sign bit of the count is the lock of
+addTexelSample. So a tile that takes the place of another (findOrInsert) clears them with its lighting, and every read
+of the lighting below leaves them out.
+TEXEL_FILLED, of the second word: the lighting is that of a coarser level, filled in, not traced (see fillTexel).
+Cleared by a traced sample, which then starts from it, see addTexelSample
+TEXEL_NEAR, of the first word: paths traced for the texel hit something near, its finer level is traced, see
+getAdaptiveLevel
+ */
+const TEXEL_FILLED = 0x8000u;
+const TEXEL_NEAR = 0x8000u;
+
+//the running average of the lighting (rgb) and the sample count it holds (a), as 4 x f16. Without the flags
 fn unpackLighting(v: vec2<u32>) -> vec4<f32> {
+	if(ADAPTIVE_LIGHTMAP){
+		return vec4(unpack2x16float(v.x & ~TEXEL_NEAR), unpack2x16float(v.y & ~TEXEL_FILLED));
+	}
 	return vec4(unpack2x16float(v.x), unpack2x16float(v.y));
 }
 
+//without the flags: a -0 would be one
 fn packLighting(l: vec4<f32>) -> vec2<u32> {
+	if(ADAPTIVE_LIGHTMAP){
+		return vec2(pack2x16float(l.rg) & ~TEXEL_NEAR, pack2x16float(l.ba) & ~TEXEL_FILLED);
+	}
 	return vec2(pack2x16float(l.rg), pack2x16float(l.ba));
 }
 

@@ -85,6 +85,9 @@ const VIEW_HOLES = 9u;
 const VIEW_FEED_TILES = 10u;
 //the lightmap itself instead of the scene, see getLightmapColor
 const VIEW_LIGHTMAP = 11u;
+//over VIEW_FULL: where the adaptive update filled the indirect texel of the pixel from a coarser level, see
+//getAdaptiveColor
+const VIEW_ADAPTIVE = 12u;
 
 struct VertexInput {
   @location(0) position : vec3<f32>,
@@ -332,6 +335,12 @@ fn getLightingStochastic(surface: Surface, levelF: f32, noise: f32, visibility: 
 	if(c.lighting.w == 0. && coarser){
 		c = gather(surface, levelBase, visibility);
 	}
+	//neither, nor the level above: with the adaptive update the paths go to the level above those first, the 2 below it
+	//have nothing while it fills (see getAdaptiveLevel in updateVirtualLightmap.wgsl). getLighting has it as the prior
+	//of the coarser level
+	if(ADAPTIVE_LIGHTMAP && c.lighting.w == 0.){
+		c = gather(surface, levelBase + 2u, visibility);
+	}
 	return normalizeLighting(c);
 }
 
@@ -557,6 +566,35 @@ fn getFeedColor(surface: Surface, albedo: vec3<f32>) -> vec3<f32> {
 	return mix(c, vec3(1., 1., 0.), .5 * missing);
 }
 
+//the 2 words of the lighting of the texel of the surface point at a level, 0 without a tile: for the flags of the
+//adaptive update, TEXEL_FILLED and TEXEL_NEAR of virtualLightmap.wgsl
+fn loadLightingWords(surface: Surface, level: u32) -> vec2<u32> {
+	let texel = getTexel(surface, level);
+	let tileIndex = findTile(surface.id, level, texel / TILE_SIZE);
+	if(tileIndex == TILE_NONE){
+		return vec2(0u);
+	}
+	return lightingBuffer[getTexelIndex(tileIndex, texel)];
+}
+
+/*
+VIEW_ADAPTIVE: c tinted by what the adaptive update did with the indirect texel of the pixel (see getAdaptiveLevel in
+updateVirtualLightmap.wgsl): green filled from 2 levels above, yellow from the level above, red traced because the
+paths of the texel above it hit something near (TEXEL_NEAR). As it is where it is traced as its light is no steady
+gradient, or was never filled
+ */
+fn getAdaptiveColor(c: vec3<f32>, surface: Surface, level: u32) -> vec3<f32> {
+	let texel = loadLightingWords(surface, level);
+	let parent = loadLightingWords(surface, level + 1u);
+	if((texel.y & TEXEL_FILLED) != 0u){
+		return mix(c, select(vec3(1., 1., 0.), vec3(0., 1., 0.), (parent.y & TEXEL_FILLED) != 0u), .5);
+	}
+	if((parent.x & TEXEL_NEAR) != 0u){
+		return mix(c, vec3(1., 0., 0.), .5);
+	}
+	return c;
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 	//before the other modes return, so it shows in all of them. The load only for the pixels of the square
@@ -665,6 +703,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 		}else if(getPixelVisibility(surface, levelF).fine){
 			c = mix(c, vec3(0., 1., 1.), .5);
 		}
+	}
+	//without the adaptive update as VIEW_FULL
+	if(ADAPTIVE_LIGHTMAP && view == VIEW_ADAPTIVE){
+		c = getAdaptiveColor(c, surface, u32(indirectLevel));
 	}
 	if(view == VIEW_CONVERGING){
 		//the visibility texel of the pixel, and its indirect texel
