@@ -63,6 +63,9 @@ struct Uniforms {
 	//it never did. See getStaleFrames
 	lightChangeStart : u32,
 	lightChangeEnd : u32,
+	//the first frame of the light that is within a tenth of the light now, 0 when it never changed more: the lighting
+	//of a texel sampled before it is of another light, see isStaleBounce
+	lightJumpFrame : u32,
 	//the model that is dragged as a capsule: its center at the start of the drag and now, and its radius. See getDragInfluence
 	dragFrom : vec3<f32>,
 	dragRadius : f32,
@@ -140,7 +143,7 @@ const ANCESTOR_LEVELS_MAX = 4u;
 const CHANGING_COUNT_MAX = 16384.;
 //the paths a texel holds at least while the light changes, in samples
 const CHANGING_SAMPLES_MIN = 4.;
-//a ray hit in a tile that missed more than this many times changeFrames of the changing light is not cached, see getCachedLighting
+//a ray hit in a texel that missed more than this many times changeFrames of the changing light is not cached, see isStaleBounce
 const STALE_BOUNCE = 4.;
 
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
@@ -213,6 +216,22 @@ cleared then, so a feed tile, which never writes it, has none: VIEW_LIGHTMAP of 
 fn getStaleFrames(lastUsed: u32) -> f32 {
 	let first = max(lastUsed, uniforms.lightChangeStart);
 	return f32(max(uniforms.lightChangeEnd, first) - first);
+}
+
+/*
+the lighting a texel or a feed tile last sampled in frame lastSampled holds is of a light that is no longer there, so it
+is not the cached lighting of a ray hit (see getCachedLighting):
+-it missed more than STALE_BOUNCE times changeFrames frames of the changing light (the day cycle)
+-or it was sampled before lightJumpFrame: the light was more than a tenth off the light now (see
+ VirtualLightmap.updateLightJump). The frames alone didn't tell: a quick drag of the sun under the horizon is fewer
+ frames than that, and the day light the texels out of view held was 100 times the light of the night. The paths kept
+ bringing it back, bounce after bounce, as light where there was none
+ */
+fn isStaleBounce(lastSampled: u32) -> bool {
+	if(uniforms.lightChangeEnd == 0u){
+		return false;
+	}
+	return getStaleFrames(lastSampled) > uniforms.changeFrames * STALE_BOUNCE || lastSampled < uniforms.lightJumpFrame;
 }
 
 //the surface point of the cell whose texels are looked up, for resetStaleTexel. Set by getCellTexels
@@ -810,8 +829,11 @@ fn getFeedStamp() -> u32 {
 the lighting the lightmap has at a hit point: the texel at the level the camera sees it at, else the coarser ones.
 The lightmap is a radiance cache for the paths of getIndirectPathSum, like the hash map of updateSpatialHash.wgsl.
 The model of the hit is hitModelIndex of rayTraceScene.wgsl.
-A tile that is out of view gets no samples of the cells, so after the light changed it holds the light of when it left:
-the bounce light of what is behind the camera would stay that of an earlier time of the day. Such a tile is no hit.
+A texel that is out of view gets no samples of the cells, so after the light changed it holds the light of when it left:
+the bounce light of what is behind the camera would stay that of an earlier time of the day. Such a texel is no hit, see
+isStaleBounce. Per texel by the frame of its claim, the frame it was last sampled in (see getLastSampled), not per tile:
+a tile in view has texels that are not, the underside of a sphere next to its top. Those kept the bounce of the sunlit
+floor after the sun went down, and lit the floor under the sphere red with it.
 
 The feed (rayFeedPaths): the cells only fill the tiles of what is in view, so a path that hits something else found
 no lighting and went on for up to bounceCount bounces. The feed is a second set of tiles that the rays fill
@@ -839,17 +861,17 @@ fn getCachedLighting(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 		let texel = getTexel(surface, level + i);
 		let tileIndex = find(surface.id, level + i, texel / TILE_SIZE);
 		if(tileIndex != TILE_NONE){
+			let texelIndex = getTexelIndex(tileIndex, texel);
 			if(checkTime){
-				let used = atomicLoad(&tileTimeBuffer[tileIndex]);
-				if(uniforms.lightChangeEnd != 0u && getStaleFrames(used) > uniforms.changeFrames * STALE_BOUNCE){
+				if(isStaleBounce(getLastSampled(getClaimIndex(texelIndex, CLAIM_INDIRECT)))){
 					continue;
 				}
 				//out of view since a drag that changed the lighting here, see markUsed
+				let used = atomicLoad(&tileTimeBuffer[tileIndex]);
 				if(used < uniforms.dragStrokeEnd && getStrokeInfluence(p, n, hitModelIndex, used) > DRAG_BOUNCE_INFLUENCE){
 					continue;
 				}
 			}
-			let texelIndex = getTexelIndex(tileIndex, texel);
 			let lighting = loadLighting(texelIndex);
 			let visibility = loadVisibility(texelIndex);
 			//both, else the next level
@@ -880,7 +902,7 @@ fn getCachedLighting(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 	}
 	if(checkTime){
 		let used = atomicLoad(&tileTimeBuffer[feedTile]);
-		var stale = uniforms.lightChangeEnd != 0u && getStaleFrames(used) > uniforms.changeFrames * STALE_BOUNCE;
+		var stale = isStaleBounce(used);
 		if(!stale && used < uniforms.dragStrokeEnd){
 			stale = getStrokeInfluence(p, n, hitModelIndex, used) > DRAG_BOUNCE_INFLUENCE;
 		}

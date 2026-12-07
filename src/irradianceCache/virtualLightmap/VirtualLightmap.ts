@@ -50,6 +50,17 @@ const SHADOW_DETAIL_DEFAULT = SHADOW_DETAIL_NAMES.indexOf('4x');
 //error while the sun turns than 2. The rays cost about .1 ms per ray while the sun moves, in visibility_main
 const SHADOW_DETAIL_LANE_RAYS = [0, 2, 2, 4];
 
+//the light of the scene in a frame, see getLightDistance: the sun (its color times its brightness, and its direction)
+//and the sky
+type LightState = {sun: Vector3, direction: Vector3, sky: Vector3};
+//how far the light can be off the light now, as a part of it (see getLightDistance), before the lighting of the frames
+//it was there in is no cached bounce light: the noon sun and sky of Sponza with the sun turned about 10 degrees, or a
+//tenth brighter or darker. See updateLightJump
+const LIGHT_JUMP = .1;
+//the steps of the light the history of updateLightJump keeps
+const LIGHT_JUMP_STEP = LIGHT_JUMP / 8;
+const luminance = (c:Vector3) => c.x * .2126 + c.y * .7152 + c.z * .0722;
+
 //what the resolve draws: the lit scene, a part of its light or a debug view. The VIEW_ constants of
 //resolveVirtualLightmap.wgsl, picked by the draw mode, see IrradianceCacheDraw
 export enum VirtualLightmapView {
@@ -220,6 +231,12 @@ export default class VirtualLightmap {
   //a tile that was out of view is behind, see getStaleFrames in updateVirtualLightmap.wgsl
   private lightChangeStart = 0;
   private lightChangeEnd = 0;
+  //the light of the frames since lightJumpFrame, the newest last: a frame only when it is LIGHT_JUMP_STEP of the light
+  //off the one before. See updateLightJump
+  private lightHistory: {frame: number, light: LightState}[] = [];
+  //the first frame of the light that is within LIGHT_JUMP of the light now, 0 when it never changed more. The
+  //lightJumpFrame of the shaders, see isStaleBounce in updateVirtualLightmap.wgsl
+  private lightJumpFrame = 0;
   private tileCountLog!: ParamLog;
   private tileCountReading = false;
   private stochasticLevels!: ParamBool;
@@ -548,6 +565,8 @@ export default class VirtualLightmap {
       this.refreshFrames = 0;
       this.lightChangeStart = 0;
       this.lightChangeEnd = 0;
+      this.lightHistory.length = 0;
+      this.lightJumpFrame = 0;
       this.sunChanging = false;
       this.dragStrokes.length = 0;
       this.dragStrokeActive = false;
@@ -584,6 +603,7 @@ export default class VirtualLightmap {
       if(!this.sunChanging) this.lightChangeStart = frame;
       this.lightChangeEnd = frame;
     }
+    this.updateLightJump(frame);
     this.updateDrag(frame);
     const evictFrames = this.getEvictFrames(camera, frame);
     const traceLanes = this.getTraceLanes(this.sampleCount.value);
@@ -593,6 +613,7 @@ export default class VirtualLightmap {
       s.setFloat('evictFrames', evictFrames);
       s.setFloat('lightChangeStart', this.lightChangeStart);
       s.setFloat('lightChangeEnd', this.lightChangeEnd);
+      s.setFloat('lightJumpFrame', this.lightJumpFrame);
       s.setFloat('pixelScale', gBuffer.height / this.referenceHeight);
       s.setFloat('texelsPerPixelMax', this.getTexelsPerPixelMax(gBuffer));
       s.setVector3('cameraPosition', camera.worldPosition);
@@ -612,8 +633,9 @@ export default class VirtualLightmap {
     if(sunChanging){
       this.refreshFrames = 0;
     }else if(this.sunChanging){
-      //the light stopped: the resolved texels take samples again, of the light as it is now
-      this.refresh(false);
+      //the light stopped: the resolved texels take samples again, of the light as it is now. Of nearly nothing of before
+      //when the light jumped within the changeFrames frames they hold, see refresh
+      this.refresh(false, this.lightJumpFrame > this.lightChangeEnd - this.changeFrames.value);
       //and once more when the texels in view are resolved again. Twice the frames that takes at a sample per frame: the
       //random pixel of a cell is not in the same texel every frame
       this.refreshFrames = Math.ceil(this.accumulationMax.value * (1 - this.refreshFraction) / this.sampleCount.value) * 2;
@@ -780,10 +802,55 @@ export default class VirtualLightmap {
     return deviation;
   }
 
+  /*
+  the frame from which the light is within LIGHT_JUMP of the light now, lightJumpFrame. The texels hold the lighting of the
+  frames they were sampled in, and the ones that are out of view (and the parts of a tile in view that are not, the
+  underside of a sphere) are not sampled. As cached bounce light those are of another light, see isStaleBounce in
+  updateVirtualLightmap.wgsl. Like getEvictFrames with the distance of the camera: from how far the light went, not
+  from the frames it changed in. A drag of the sun under the horizon in 1 second is 60 frames, less than the 120 of
+  STALE_BOUNCE, and it took all of the light that the texels out of view held.
+  Only later: a light that comes back to how it was before doesn't make those texels fresh again, the history starts at
+  lightJumpFrame
+   */
+  private updateLightJump(frame:number) {
+    const light: LightState = {
+      sun: new Vector3(...this.updateShader.getUniformValue('directionalColor')).multiplyScalar(this.updateShader.getUniformValue('directionalBrightness')[0]),
+      direction: this.scene.sunDirection.clone(),
+      sky: this.scene.skyColor.clone(),
+    };
+    const history = this.lightHistory;
+    if(history.length > 0 && this.getLightDistance(history[history.length - 1].light, light) <= LIGHT_JUMP_STEP) return;
+    history.push({frame, light});
+    //the newest light that is too far off: the frames up to the next one are of another light
+    for(let i = history.length - 2; i >= 0; i--){
+      if(this.getLightDistance(history[i].light, light) > LIGHT_JUMP){
+        this.lightJumpFrame = history[i + 1].frame;
+        history.splice(0, i + 1);
+        break;
+      }
+    }
+  }
+
+  //how far apart 2 lights are as a part of the brighter one: of their sun the change of its color, and of its direction
+  //times the dimmer one, and of the sky the change of its color. The sky times PI, the irradiance under an open sky of its
+  //radiance, as the sun is its irradiance. Luminance, so a tint counts as its brightness
+  private getLightDistance(a:LightState, b:LightState) {
+    const sunA = luminance(a.sun), sunB = luminance(b.sun);
+    const skyA = luminance(a.sky) * Math.PI, skyB = luminance(b.sky) * Math.PI;
+    const total = Math.max(sunA + skyA, sunB + skyB, 1e-6);
+    const sunChange = Math.abs(luminance(a.sun.clone().subtract(b.sun)));
+    const turn = Math.min(sunA, sunB) * Vector3.distance(a.direction, b.direction);
+    const skyChange = Math.abs(luminance(a.sky.clone().subtract(b.sky))) * Math.PI;
+    return (sunChange + turn + skyChange) / total;
+  }
+
   //see refresh_main in updateVirtualLightmap.wgsl. second: the texels that took no samples since the first refresh go
-  //back further
-  private refresh(second:boolean) {
-    const count = Math.max(1, Math.floor(this.accumulationMax.value * this.refreshFraction));
+  //back further. jumped: the light jumped (see updateLightJump) within the changeFrames frames of light the texels held
+  //while it changed: they go back to 1 sample, as most of what they hold is of another light. The day light of a quick
+  //drag of the sun under the horizon was 100 times that of the night, the eighth of it that refreshCount keeps (and the
+  //64th after the second refresh) was still brighter than the night
+  private refresh(second:boolean, jumped = false) {
+    const count = jumped ? 1 : Math.max(1, Math.floor(this.accumulationMax.value * this.refreshFraction));
     this.refreshShader.setFloat('refreshCount', count);
     this.refreshShader.setFloat('refreshCountIdle', second ? Math.max(1, Math.floor(count * this.refreshFraction)) : count);
     //the visibility the first time only: it held the samples of directChangeFrames while the light changed, so its
