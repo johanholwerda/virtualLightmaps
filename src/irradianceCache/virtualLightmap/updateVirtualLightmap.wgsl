@@ -887,7 +887,13 @@ fn getFeedStamp() -> u32 {
 }
 
 /*
-the lighting the lightmap has at a hit point: the texel at the level the camera sees it at, else the coarser ones.
+the lighting the lightmap has at a hit point: the texel at the level the camera sees it at, not a coarser one when that
+has none. A texel holds the mean of the pixels that sampled it, and a coarse one that the camera saw part of holds that
+part: in Sponza the ones at the arcades seen from the start view hold the light of their side of the courtyard. Paths
+from the gallery after the camera went there hit their dark side, and the gallery stayed 1.23 times the reference (24
+bounces) at low and medium, 1.17 at high; with this 1.15 and 1.1. A reset there 0.75 -> 0.87 times at low, 0.83 -> 0.91
+at medium, 0.87 -> 0.91 at high: those texels bring the paths of a reset to an end before the cache has their bounces.
+The same GPU time with the day cycle on.
 The lightmap is a radiance cache for the paths of getIndirectPathSum, like the hash map of updateSpatialHash.wgsl.
 The model of the hit is hitModelIndex of rayTraceScene.wgsl.
 A texel that is out of view gets no samples of the cells, so after the light changed it holds the light of when it left:
@@ -920,37 +926,32 @@ fn getCachedLighting(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 	//only read when the light changed or a model was dragged: the times of the tiles of the cells are written by
 	//claim_main, not in this pass
 	let checkTime = uniforms.lightChangeEnd != 0u || uniforms.dragStrokeEnd != 0u;
-	for(var i = 0u; i <= min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX); i++){
-		let texel = getTexel(surface, level + i);
-		let tileIndex = find(surface.id, level + i, texel / TILE_SIZE);
-		if(tileIndex != TILE_NONE){
-			let texelIndex = getTexelIndex(tileIndex, texel);
-			if(checkTime){
-				let lastSampled = getLastSampled(getClaimIndex(texelIndex, CLAIM_INDIRECT));
-				if(isStaleBounce(lastSampled)){
-					continue;
-				}
-				//not sampled since a drag that changed the lighting here, see resetStaleTexel. Per texel too: the floor
-				//under a dragged sphere is in a tile in view, but has no pixels
-				if(lastSampled < uniforms.dragStrokeEnd && getStrokeInfluence(p, n, hitModelIndex, lastSampled) > DRAG_BOUNCE_INFLUENCE){
-					continue;
-				}
+	let hitTexel = getTexel(surface, level);
+	let tileIndex = find(surface.id, level, hitTexel / TILE_SIZE);
+	if(tileIndex != TILE_NONE){
+		let texelIndex = getTexelIndex(tileIndex, hitTexel);
+		var stale = false;
+		if(checkTime){
+			let lastSampled = getLastSampled(getClaimIndex(texelIndex, CLAIM_INDIRECT));
+			//or not sampled since a drag that changed the lighting here, see resetStaleTexel. Per texel too: the floor
+			//under a dragged sphere is in a tile in view, but has no pixels
+			stale = isStaleBounce(lastSampled) ||
+				(lastSampled < uniforms.dragStrokeEnd && getStrokeInfluence(p, n, hitModelIndex, lastSampled) > DRAG_BOUNCE_INFLUENCE);
+		}
+		let lighting = loadLighting(texelIndex);
+		let visibilityWord = loadVisibilityWord(texelIndex);
+		let visibility = unpackVisibility(visibilityWord);
+		//both, else the feed
+		if(!stale && lighting.a > 0. && visibility.a > 0.){
+			//the sun is traced at the hit point, see cachedSunTraced
+			if(isVisibilityVaried(visibilityWord)){
+				cachedSunTraced = true;
+				return lighting;
 			}
-			let lighting = loadLighting(texelIndex);
-			let visibilityWord = loadVisibilityWord(texelIndex);
-			let visibility = unpackVisibility(visibilityWord);
-			//both, else the next level
-			if(lighting.a > 0. && visibility.a > 0.){
-				//the sun is traced at the hit point, see cachedSunTraced
-				if(isVisibilityVaried(visibilityWord)){
-					cachedSunTraced = true;
-					return lighting;
-				}
-				//its indirect light and its sun, combined like the paths combine them (see combineLighting in
-				//pathTrace.wgsl). The cosine of the hit normal: the rays don't see the normal maps
-				let sun = getSunLighting(n, visibility.rgb);
-				return vec4(combineLighting(lighting.rgb, sun), lighting.a);
-			}
+			//its indirect light and its sun, combined like the paths combine them (see combineLighting in
+			//pathTrace.wgsl). The cosine of the hit normal: the rays don't see the normal maps
+			let sun = getSunLighting(n, visibility.rgb);
+			return vec4(combineLighting(lighting.rgb, sun), lighting.a);
 		}
 	}
 	if(uniforms.rayFeedPaths <= 0.){
