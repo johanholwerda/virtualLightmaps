@@ -4,13 +4,13 @@
 
 Irradiance cache by storing a virtual lightmap that is accessed by a hash map. The quality seems to be higher than that of other irradiance cache methods. This is useful when pre-baked lightmaps would take too much memory or when the lightmap needs to be updated because of a change in scene geometry or lighting, or when a high lightmap resolution is needed when a surface is seen from up close. It has a LOD / mipmap structure so surfaces close by have more resolution than surfaces far away. The lightmap size and resolution in this example are set in a way that the lightmap cannot hold the whole scene so moving the camera around will continuously create and evict lightmap tiles. A larger scene would not bring the lighting quality down. The scene is continuously pathtraced while lightmap tiles are not converged. 
 
-![Colonnade with colored walls bleeding light](docs/images/colonnade.webp)
+![Arcade with sunlight on the floor and colored light bleeding from the drapes onto the vault](docs/images/arcade.webp)
 
-![Courtyard with sunlight and colored boxes](docs/images/courtyard.webp)
+![Courtyard seen from above with colored drapes and a red sphere](docs/images/courtyard-above.webp)
 
-![Helmet model on the floor in sun and shadow](docs/images/helmet.webp)
+![Corridor lit through red, green and blue curtains](docs/images/curtains.webp)
 
-![Lightmap tiles](docs/images/tiles.webp)
+![Courtyard through an arch with curtains, a blue cylinder and a red sphere](docs/images/courtyard-curtains.webp)
 
 How it works:
 
