@@ -774,6 +774,14 @@ adds a sample of sun visibility (rgb, see getSeededSunVisibility) to a texel and
 samples it holds. The visibility is 1 word, so no lock like addTexelSample: a compare exchange, which tries again with
 the word another thread wrote meanwhile.
 A new texel starts from prior, the visibility of the texel of the level above, as at most getVisibilitySeed samples.
+Not when its first sample is VISIBILITY_VARIED_STEP or more from prior (a sample of a cell, see weight): the coarser
+texel is mostly light where this one is in shadow, or the other way. Its samples can be of another part of it, from a
+view of before: the coarse texels of the floor of a colonnade of Sponza, filled from the courtyard, held the sunlit
+floor between the columns. The texels of the hallway behind, seen after the camera went there, started from that and
+kept getVisibilitySeed / directAccumulationMax of it once resolved: a few percent of the sun in the shadow, which is
+many times the bounce light there, as bright speckled patches on the floor. The seed is for a texel that is as its
+coarser one, so a first sample that differs that much replaces it. Medium, 1080p: none of those patches left, at
+low a spot of a few hundred pixels of the 4600
 countMax: the samples it holds at most, also before the sample is added: when the light starts to change a resolved
 texel holds directAccumulationMax, and its first sample of the changing light weighed 1 of those, so a moving shadow
 started behind. Returns prior when the sample is dropped.
@@ -804,7 +812,7 @@ fn addVisibilitySample(index: u32, sample: vec3<f32>, prior: vec4<f32>, countMax
 	for(var i = 0u; i < VISIBILITY_TRIES; i++){
 		var v = unpackVisibility(old);
 		var varied = isVisibilityVaried(old) && v.a > 0.;
-		if(v.a == 0. && prior.a > 0.){
+		if(v.a == 0. && prior.a > 0. && (weight < 1. || all(abs(sample - prior.rgb) < vec3(VISIBILITY_VARIED_STEP)))){
 			v = vec4(prior.rgb, min(prior.a, getVisibilitySeed()));
 		}
 		if(weight >= 1. && v.a > 0. && any(abs(sample - v.rgb) >= vec3(VISIBILITY_VARIED_STEP))){
@@ -852,6 +860,21 @@ they are together, in workgroups where every thread has them
  */
 var<private> feedRefreshing: bool;
 
+/*
+the last getCachedLighting found a texel whose visibility varied (isVisibilityVaried): the edge of a shadow goes
+through it, so the mean of its visibility is not that of the hit point. It returned the indirect light of the texel
+only, and the path traces the sun at the hit itself, see getIndirectPathSum: with the chance directionalProbability
+a sun ray, else the indirect light, which is the combineLighting of the 2 on average.
+The texel can be up to ancestorLevels coarser than the level of the hit, and filled from another view, which saw
+another part of it: the coarse texels of a colonnade of Sponza, filled from the courtyard, had the sunlit floor and
+columns between the arches, and the paths of the hallway behind took that sun as bounce light where the hit point
+was in shadow. Bright smudges on its vaults, and the hallway half again as bright as the path traced reference,
+for good: the texels there were resolved. 1080p, the hallway after the camera came from the start view: its mean went
+from 1.5 to 1.25 times the reference (12 bounces) at medium, the vaults from 1.65 to 1.25, and the smudges were gone;
+at high from 1.35 to 1.15, at low from 1.6 to 1.2. The sun rays are only of the paths that hit such a texel
+ */
+var<private> cachedSunTraced: bool;
+
 //ADAPTIVE_LIGHTMAP: the paths of getIndirectPathSum whose first ray hits within pathNearDistance, counted in
 //pathNearHits. Set by trace_main, 0 without it: no path is near then
 var<private> pathNearDistance: f32;
@@ -872,6 +895,7 @@ the bounce light of what is behind the camera would stay that of an earlier time
 isStaleBounce. Per texel by the frame of its claim, the frame it was last sampled in (see getLastSampled), not per tile:
 a tile in view has texels that are not, the underside of a sphere next to its top. Those kept the bounce of the sunlit
 floor after the sun went down, and lit the floor under the sphere red with it.
+A texel whose visibility varied returns its indirect light only, the path traces the sun: see cachedSunTraced.
 
 The feed (rayFeedPaths): the cells only fill the tiles of what is in view, so a path that hits something else found
 no lighting and went on for up to bounceCount bounces. The feed is a second set of tiles that the rays fill
@@ -885,6 +909,7 @@ the vars with it. A feed tile is kept while rays look at it, and a stale one is 
  */
 fn getCachedLighting(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 	feedOn = false;
+	cachedSunTraced = false;
 	if(uniforms.cacheBounces == 0u){
 		return vec4(0.);
 	}
@@ -912,9 +937,15 @@ fn getCachedLighting(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 				}
 			}
 			let lighting = loadLighting(texelIndex);
-			let visibility = loadVisibility(texelIndex);
+			let visibilityWord = loadVisibilityWord(texelIndex);
+			let visibility = unpackVisibility(visibilityWord);
 			//both, else the next level
 			if(lighting.a > 0. && visibility.a > 0.){
+				//the sun is traced at the hit point, see cachedSunTraced
+				if(isVisibilityVaried(visibilityWord)){
+					cachedSunTraced = true;
+					return lighting;
+				}
 				//its indirect light and its sun, combined like the paths combine them (see combineLighting in
 				//pathTrace.wgsl). The cosine of the hit normal: the rays don't see the normal maps
 				let sun = getSunLighting(n, visibility.rgb);
@@ -978,7 +1009,8 @@ starts on its next path in the same step, while the others bounce.
 The sun ray of a hit is a step of the loop too, a traceRay with anyHit, so nothing waits on it.
 Keep this the only traceRay call site of the loop, like sampleRay: use the one or the other in a shader.
 
-A path ends at the first hit that the tiles of the cells have lighting for (getCachedLighting). Where they have none:
+A path ends at the first hit that the tiles of the cells have lighting for (getCachedLighting), or with its sun ray
+there when the visibility of that texel varied (cachedSunTraced). Where they have none:
 -without the feed (rayFeedPaths 0) it goes on like sampleRay, for up to bounceCount bounces
 -with the feed it is at most 2 rays and a sun ray, whatever bounceCount:
  1 the first hit ends in its feed texel, with the chance of the part of rayFeedPaths paths that texel holds. Else the
@@ -1041,14 +1073,21 @@ fn getIndirectPathSum(p: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, seed: vec2<u32>
 			col *= hit.color;
 			feedCol *= hit.color;
 			let cached = getCachedLighting(hitPoint, hitNormal);
-			if(cached.a > 0.){
+			if(cached.a > 0. && !cachedSunTraced){
 				light = cached.rgb;
 			}else{
 				let r = hash44ff(vec4(hitPoint, f32(i)));
 				//the path goes on with a sun ray that counts for this much, or with a bounce
 				var sunWeight = 0.;
 				var bounces = false;
-				if(!feedOn){
+				if(cached.a > 0.){
+					//the indirect light of the texel, or its sun traced, see cachedSunTraced
+					if(r.z < uniforms.directionalProbability){
+						sunWeight = 1.;
+					}else{
+						light = cached.rgb;
+					}
+				}else if(!feedOn){
 					if(r.z < uniforms.directionalProbability){
 						sunWeight = 1.;
 					}else{
