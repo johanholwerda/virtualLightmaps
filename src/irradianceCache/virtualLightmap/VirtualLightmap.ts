@@ -36,8 +36,8 @@ const QUALITY_SETTINGS: QualitySetting[] = [
   //halving traceSamplesMax makes it be clamped to the max almost all the time. Lowering smooths out the frame duration spikes
   {lightmapSize: 2048, texelsPerPixel: Math.sqrt(1/64), sampleCount: 8, referenceCellSize: Math.sqrt(32 ), traceSamplesMax: 256, accumulationMax: 1024, halfRes: true},
   {lightmapSize: 3072, texelsPerPixel: Math.sqrt(1/32), sampleCount: 16, referenceCellSize: Math.sqrt(16), traceSamplesMax: 512, accumulationMax: 1024, halfRes: true},
-  {lightmapSize: 4096, texelsPerPixel: Math.sqrt(1/16), sampleCount: 24, referenceCellSize: Math.sqrt(8), traceSamplesMax: 1024, accumulationMax: 2048, halfRes: false},
-  {lightmapSize: 6144, texelsPerPixel: Math.sqrt(1/8), sampleCount: 32, referenceCellSize: Math.sqrt(4), traceSamplesMax: 2048, accumulationMax: 2048, halfRes: false},
+  {lightmapSize: 4096, texelsPerPixel: Math.sqrt(1/16), sampleCount: 24, referenceCellSize: Math.sqrt(8), traceSamplesMax: 1024, accumulationMax: 8192, halfRes: false},
+  {lightmapSize: 6144, texelsPerPixel: Math.sqrt(1/8), sampleCount: 32, referenceCellSize: Math.sqrt(4), traceSamplesMax: 2048, accumulationMax: 8192, halfRes: false},
 ];
 const QUALITY_DEFAULT = QUALITY_NAMES.indexOf('high');
 
@@ -444,10 +444,15 @@ export default class VirtualLightmap {
     this.rayGraph = pgUpdate.addParamBool('rayGraph', false);
     //paths the running average of a texel holds, so a higher sampleCount gets there in fewer frames. Lower reacts faster to
     //changes, higher is less noisy. A texel that holds them gets no more paths while the light doesn't change, it is resolved.
-    //At most 2048: the count is an f16, which has no gaps between its integers up to there.
-    //The resolve too, for VirtualLightmapView.CONVERGING
+    //In Sponza at 1080p (high) the dark walls under the arcade had blotches of the size of the texels at 2048 (the max
+    //before), the noise of their paths: they see a little of the sunlit floor, most paths bring little light and a few
+    //far more. 8192 halves that noise, for 4 times the paths: the texels are as before until the frame they were resolved
+    //at, they go on getting better after it (about 550 frames instead of 140). Measured at a traceSamplesMax of 2048 (before
+    //it was lowered to 1024): the cells that wanted to trace stayed under 62% of it, also from a reset.
+    //At most 16384: the count is an f16, which has steps of 8 up to there, and sampleCount is a multiple of 8.
+    //The resolve too, for VirtualLightmapView.CONVERGING and the weights of the texels
     const setResolveAccumulationMax = (value: number) => this.resolveMaterials.forEach(m => m.setFloat('accumulationMax', value));
-    this.accumulationMax = pgUpdate.addParamInt('accumulationMax', QUALITY_SETTINGS[QUALITY_DEFAULT].accumulationMax, 8, 2048, { ...params2, step:8, callback: setResolveAccumulationMax });
+    this.accumulationMax = pgUpdate.addParamInt('accumulationMax', QUALITY_SETTINGS[QUALITY_DEFAULT].accumulationMax, 8, 16384, { ...params2, step:8, callback: setResolveAccumulationMax });
     setResolveAccumulationMax(this.accumulationMax.value);
     this.scene = scene;
     //the paths end at their first hit, in the lighting the lightmap has there, instead of tracing bounceCount bounces
