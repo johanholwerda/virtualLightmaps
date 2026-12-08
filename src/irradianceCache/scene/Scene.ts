@@ -6,7 +6,7 @@ import ShaderBase from "webGPU-framework/renderer/material/ShaderBase";
 import LogGL from "webGPU-framework/renderer/core/LogGL";
 import ModelBVH from "./ModelBVH";
 import BlueNoiseTexture2D16Bits from "webGPU-framework/utils/texture/BlueNoiseTexture2D16Bits";
-import LightmapMesh from "./LightmapMesh";
+import LightmapMesh, {PUSH_SLACK} from "./LightmapMesh";
 import GLBGeometry from "./GLBGeometry";
 import GLBLoader from "./GLBLoader";
 import NormalMaps from "./NormalMaps";
@@ -229,6 +229,123 @@ export default class Scene {
   }
 
   private static readonly unitHalfSize = new Vector3(1, 1, 1);
+
+  /*
+  Moves a sphere of radius (in m) from from to to, and changes to into where it stops: out of every model but the sky,
+  it slides along them. In steps of half the radius, so it can't pass through a thin wall (the banners) in one step,
+  and each step is pushed out of the models, see pushOutSphere. For the camera, see IrradianceCacheDraw
+   */
+  public collideSphere(from:Vector3, to:Vector3, radius:number){
+    const delta = Vector3.subtract(to, from);
+    const steps = Math.min(Math.max(Math.ceil(delta.length() / (radius * .5)), 1), 64);
+    delta.multiplyScalar(1 / steps);
+    const position = from.clone();
+    for(let i = 0; i < steps; i++){
+      position.add(delta);
+      this.pushOutSphere(position, radius);
+    }
+    //a NaN would reach the TAA and the lightmap through the camera
+    if(Number.isFinite(position.x + position.y + position.z)) to.copy(position);
+  }
+
+  //moves center out of the models: a sphere of radius at center at most touches them
+  private pushOutSphere(center:Vector3, radius:number){
+    const local = new Vector3();
+    for(const model of this.models){
+      if(model === this.sky) continue;
+      const m = model.transform.worldMatrix.m;
+      //the length of every axis of the model, and the center along them, in m
+      const sx = Math.hypot(m[0], m[1], m[2]), sy = Math.hypot(m[4], m[5], m[6]), sz = Math.hypot(m[8], m[9], m[10]);
+      const dx = center.x - m[12], dy = center.y - m[13], dz = center.z - m[14];
+      //the bounding sphere first, it skips most models
+      const bound = this.getBoundingRadius(model) + radius;
+      if(dx * dx + dy * dy + dz * dz > bound * bound) continue;
+
+      if(model.primitiveType == PrimitiveType.MESH){
+        //a uniform scale, see createSponza: the radius scales with it
+        local.copy(center).transform(model.transform.worldMatrix.inverse);
+        if(this.mesh.pushOutSphere(local, radius / sx)) center.copy(local.transform(model.transform.worldMatrix));
+        continue;
+      }
+      local.setValues(
+        (dx * m[0] + dy * m[1] + dz * m[2]) / sx,
+        (dx * m[4] + dy * m[5] + dz * m[6]) / sy,
+        (dx * m[8] + dy * m[9] + dz * m[10]) / sz,
+      );
+      if(!Scene.pushOutOfPrimitive(model.primitiveType, local, sx, sy, sz, radius)) continue;
+      //back along the unit axes
+      const ux = local.x / sx, uy = local.y / sy, uz = local.z / sz;
+      center.setValues(
+        m[12] + m[0] * ux + m[4] * uy + m[8] * uz,
+        m[13] + m[1] * ux + m[5] * uy + m[9] * uz,
+        m[14] + m[2] * ux + m[6] * uy + m[10] * uz,
+      );
+    }
+  }
+
+  /*
+  p: the center of the sphere along the axes of the model, in m, from its center. sx, sy and sz: the half size of the
+  model along them, the length of the axes of its world matrix (the primitives fill the -1 to 1 cube: a cylinder along
+  y, see iCylinder in rayTraceScene.wgsl). Moves p out to radius from the surface, the shortest way out when it is
+  inside. Like LightmapMesh.pushOutSphere only when it is deeper in than PUSH_SLACK of the radius. Returns whether
+  it moved
+   */
+  private static pushOutOfPrimitive(type:PrimitiveType, p:Vector3, sx:number, sy:number, sz:number, radius:number):boolean{
+    const contact = radius * (1 - PUSH_SLACK);
+    if(type == PrimitiveType.SPHERE){
+      const r = Math.max(sx, sy, sz);
+      const length = p.length();
+      if(length >= r + contact) return false;
+      if(length > 0) p.multiplyScalar((r + radius) / length);
+      else p.setValues(0, r + radius, 0);
+      return true;
+    }
+    if(type == PrimitiveType.CUBE){
+      const qx = Math.min(Math.max(p.x, -sx), sx), qy = Math.min(Math.max(p.y, -sy), sy), qz = Math.min(Math.max(p.z, -sz), sz);
+      const dx = p.x - qx, dy = p.y - qy, dz = p.z - qz;
+      const distance = Math.hypot(dx, dy, dz);
+      if(distance >= contact) return false;
+      if(distance > 0){
+        const push = radius / distance;
+        p.setValues(qx + dx * push, qy + dy * push, qz + dz * push);
+        return true;
+      }
+      //inside: out through the nearest face
+      const ex = sx - Math.abs(p.x), ey = sy - Math.abs(p.y), ez = sz - Math.abs(p.z);
+      if(ex <= ey && ex <= ez) p.x = Math.sign(p.x || 1) * (sx + radius);
+      else if(ey <= ez) p.y = Math.sign(p.y || 1) * (sy + radius);
+      else p.z = Math.sign(p.z || 1) * (sz + radius);
+      return true;
+    }
+    if(type == PrimitiveType.CYLINDER){
+      const r = Math.max(sx, sz);
+      const radial = Math.hypot(p.x, p.z);
+      const qScale = radial > r ? r / radial : 1;
+      const qx = p.x * qScale, qy = Math.min(Math.max(p.y, -sy), sy), qz = p.z * qScale;
+      const dx = p.x - qx, dy = p.y - qy, dz = p.z - qz;
+      const distance = Math.hypot(dx, dy, dz);
+      if(distance >= contact) return false;
+      if(distance > 0){
+        const push = radius / distance;
+        p.setValues(qx + dx * push, qy + dy * push, qz + dz * push);
+        return true;
+      }
+      //inside: out through the side or a cap, whichever is nearer
+      if(r - radial <= sy - Math.abs(p.y)){
+        if(radial > 0){
+          const scale = (r + radius) / radial;
+          p.x *= scale;
+          p.z *= scale;
+        }else{
+          p.x = r + radius;
+        }
+      }else{
+        p.y = Math.sign(p.y || 1) * (sy + radius);
+      }
+      return true;
+    }
+    return false;
+  }
 
   //the radius of a sphere around the world position of the model that contains it: of a sphere its longest axis, else
   //half the diagonal of its box

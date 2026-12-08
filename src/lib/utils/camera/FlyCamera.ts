@@ -36,6 +36,9 @@ export default class FlyCamera extends Camera {
   private _translateFade: number = 0;
   //false while the left mouse button drags something else, like a Pivot
   public mouseRotationEnabled: boolean = true;
+  //keeps the camera out of the geometry: gets where the camera was and where it moves to this frame, and changes to
+  //into where it may go. The speed then loses what pushes into the geometry, so the camera slides along it
+  public collide: ((from: Vector3, to: Vector3) => void) | null = null;
 
   constructor(renderer: Renderer, opts: Partial<FlyCameraOptions> = {}) {
     const options = {...defaultFlyCameraOptions, ...opts};
@@ -91,7 +94,21 @@ export default class FlyCamera extends Camera {
     //by dt, so it moves and slows down as fast at any frame rate. the same as before at 60 fps
     const dt = this._renderer.time.dt;
     const speed = this._translateSpeed;
+    const from = this.collide ? this.view.position : null;
     this.view.translateValues(speed.x * dt, speed.y * dt, speed.z * dt);
+    if (from && this.collide) {
+      const wanted = this.view.position;
+      const to = wanted.clone();
+      this.collide(from, to);
+      this.view.position = to;
+      const push = to.subtract(wanted);
+      const length = push.length();
+      if (length > 0) {
+        push.multiplyScalar(1 / length);
+        const into = Vector3.dot(speed, push);
+        if (into < 0) speed.add(push.multiplyScalar(-into));
+      }
+    }
     speed.multiplyScalar(dampingFactor(Math.pow(0.95, this._dampingModifier), dt));
     //on top of the damping a linear fade to 0 since the last key input, like the easing of StreetviewRotationController
     if (this._stopDuration > 0) {

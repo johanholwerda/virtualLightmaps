@@ -25,6 +25,8 @@ const NODE_VEC4S = 7;
 const MESH_LEAF = 0x80000000;
 //MESH_EMPTY of rayTraceScene.wgsl: a child slot of a node that is not used
 const MESH_EMPTY = 0xFFFFFFFF;
+//a sphere that pushOutSphere moves out of the geometry: deeper in than this part of its radius, see there
+export const PUSH_SLACK = 1e-4;
 //MESH_TRANSMIT_FLAG of rayTraceScene.wgsl, in the chart of a triangle that lets light through
 const MESH_TRANSMIT_FLAG = 0x80000000;
 //2 points of an island near each other in the chart that are more than this times further apart in the scene (plus a
@@ -183,6 +185,123 @@ export default class LightmapMesh {
     if(colors && colors.length != this.triangleCount) throw new Error('LightmapMesh: a color per triangle is needed');
     //the worst case is not what the rays need, see MESH_STACK_SIZE
     if(LogGL.ENABLED) LogGL.log('LightmapMesh: triangles', this.triangleCount, 'parts', this.partCount, 'charts', this.chartCount, 'BVH nodes', this.nodeCount4, 'stack worst case', this.stackNeed, 'of', MESH_STACK_SIZE);
+  }
+
+  /*
+  Moves center (in the -1 to 1 cube of the mesh) out of the triangles it is closer to than radius, so a sphere of that
+  radius at most touches them: away from the closest point of the triangle, or along its normal when it is on it. A push
+  out of one triangle can push into another (a corner), so it takes passes until nothing moves. On the binary BVH of
+  buildBVH, whose leaves hold parts of triangles: a part box that the sphere touches pushes against its whole triangle.
+  Only a sphere deeper in than PUSH_SLACK of the radius is pushed, so one left at the radius stays where it is and
+  rounding doesn't move a camera that stands against a wall (that would restart groundTruth every frame). Returns
+  whether it moved. For the camera, see Scene.collideSphere
+   */
+  public pushOutSphere(center: Vector3, radius: number, passes = 4): boolean {
+    const p = this.positions, idx = this.indices;
+    const nodeMin = this.nodeMin, nodeMax = this.nodeMax;
+    const closest = LightmapMesh.closestScratch;
+    const radius2 = radius * radius;
+    const contact2 = radius2 * (1 - PUSH_SLACK) * (1 - PUSH_SLACK);
+    const stack: number[] = [];
+    let moved = false;
+    for(let pass = 0; pass < passes; pass++){
+      let pushed = false;
+      stack.length = 0;
+      stack.push(0);
+      while(stack.length){
+        const node = stack.pop()!;
+        //the squared distance from the center to the box of the node
+        let d2 = 0;
+        for(let a = 0; a < 3; a++){
+          const c = a == 0 ? center.x : a == 1 ? center.y : center.z;
+          const d = Math.max(nodeMin[node * 3 + a] - c, 0, c - nodeMax[node * 3 + a]);
+          d2 += d * d;
+        }
+        if(d2 > radius2) continue;
+        const count = this.nodeCount[node];
+        if(count == 0){
+          stack.push(this.nodeLeftFirst[node], this.nodeLeftFirst[node] + 1);
+          continue;
+        }
+        const first = this.nodeLeftFirst[node];
+        for(let k = first; k < first + count; k++){
+          const t = this.parts[k];
+          const a = idx[t * 3] * 3, b = idx[t * 3 + 1] * 3, c = idx[t * 3 + 2] * 3;
+          if(!LightmapMesh.closestPointOnTriangle(center.x, center.y, center.z,
+            p[a], p[a + 1], p[a + 2], p[b], p[b + 1], p[b + 2], p[c], p[c + 1], p[c + 2], closest)) continue;
+          let dx = center.x - closest[0], dy = center.y - closest[1], dz = center.z - closest[2];
+          const distance2 = dx * dx + dy * dy + dz * dz;
+          if(distance2 >= contact2) continue;
+          let distance = Math.sqrt(distance2);
+          if(distance < radius * 1e-4){
+            //on the triangle: along its normal
+            const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2];
+            const vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2];
+            dx = uy * vz - uz * vy;
+            dy = uz * vx - ux * vz;
+            dz = ux * vy - uy * vx;
+            distance = Math.hypot(dx, dy, dz);
+            if(!(distance > 0)) continue;
+          }
+          const push = radius / distance;
+          center.setValues(closest[0] + dx * push, closest[1] + dy * push, closest[2] + dz * push);
+          pushed = moved = true;
+        }
+      }
+      if(!pushed) break;
+    }
+    return moved;
+  }
+
+  private static readonly closestScratch = new Float64Array(3);
+
+  //the point of the triangle abc closest to p, into out (Ericson, Real-Time Collision Detection 5.1.5). False for a
+  //triangle without area
+  private static closestPointOnTriangle(px: number, py: number, pz: number,
+                                        ax: number, ay: number, az: number,
+                                        bx: number, by: number, bz: number,
+                                        cx: number, cy: number, cz: number, out: Float64Array): boolean {
+    const abx = bx - ax, aby = by - ay, abz = bz - az;
+    const acx = cx - ax, acy = cy - ay, acz = cz - az;
+    const nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx;
+    if(!(nx * nx + ny * ny + nz * nz > 0)) return false;
+    const set = (x: number, y: number, z: number) => {
+      out[0] = x;
+      out[1] = y;
+      out[2] = z;
+      return true;
+    };
+    const apx = px - ax, apy = py - ay, apz = pz - az;
+    const d1 = abx * apx + aby * apy + abz * apz;
+    const d2 = acx * apx + acy * apy + acz * apz;
+    if(d1 <= 0 && d2 <= 0) return set(ax, ay, az);
+    const bpx = px - bx, bpy = py - by, bpz = pz - bz;
+    const d3 = abx * bpx + aby * bpy + abz * bpz;
+    const d4 = acx * bpx + acy * bpy + acz * bpz;
+    if(d3 >= 0 && d4 <= d3) return set(bx, by, bz);
+    const vc = d1 * d4 - d3 * d2;
+    if(vc <= 0 && d1 >= 0 && d3 <= 0){
+      const v = d1 / (d1 - d3);
+      return set(ax + abx * v, ay + aby * v, az + abz * v);
+    }
+    const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+    const d5 = abx * cpx + aby * cpy + abz * cpz;
+    const d6 = acx * cpx + acy * cpy + acz * cpz;
+    if(d6 >= 0 && d5 <= d6) return set(cx, cy, cz);
+    const vb = d5 * d2 - d1 * d6;
+    if(vb <= 0 && d2 >= 0 && d6 <= 0){
+      const w = d2 / (d2 - d6);
+      return set(ax + acx * w, ay + acy * w, az + acz * w);
+    }
+    const va = d3 * d6 - d5 * d4;
+    if(va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0){
+      const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+      return set(bx + (cx - bx) * w, by + (cy - by) * w, bz + (cz - bz) * w);
+    }
+    const denom = 1 / (va + vb + vc);
+    const v = vb * denom, w = vc * denom;
+    if(!Number.isFinite(v) || !Number.isFinite(w)) return false;
+    return set(ax + abx * v + acx * w, ay + aby * v + acy * w, az + abz * v + acz * w);
   }
 
   //the albedo (rgb in 0 to 1) and the chance a ray passes through the triangle (transmission, 0 for an opaque one) as a

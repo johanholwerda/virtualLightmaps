@@ -20,6 +20,10 @@ import TAA from "./taa/TAA";
 import DayCycle from "./scene/DayCycle";
 import SceneEditor from "./scene/SceneEditor";
 
+//in m, the sphere around the camera that the geometry can't enter. Past the corners of the near plane (.1 at a fov of 1),
+//.18 m away at an aspect of 2.5, so the near plane never cuts into a wall
+const CAMERA_RADIUS = .25;
+
 //the drawMode param: the virtual lightmap with one of its views (see VirtualLightmapView), groundTruth, or a view of
 //the gBuffer. In the order of the dropdown, see DRAW_MODE_NAMES
 enum DrawMode {
@@ -134,6 +138,11 @@ export default class IrradianceCacheDraw {
     paramGroup.addParamFloat('exposure', 1.5, 0, 10, { materials: paramGroupMaterials });
     this.taa.init(paramGroup);
     this.scene.init();
+    //the camera slides along the geometry instead of flying into it, see Scene.collideSphere
+    const setCameraCollision = (value: boolean) => {
+      this.camera.collide = value ? (from, to) => this.scene.collideSphere(from, to, CAMERA_RADIUS) : null;
+    };
+    setCameraCollision(paramGroup.addParamBool('cameraCollision', true, { callback: setCameraCollision }).value);
     const cachedPathMaterials = [
       this.sceneRendererForward.material,
       //all its passes: visibility_main traces the sun too, the claim pass uses sunRadius for the shadow of a dragged model
