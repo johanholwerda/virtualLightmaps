@@ -34,10 +34,10 @@ type QualitySetting = {lightmapSize: number, texelsPerPixel: number, sampleCount
 const QUALITY_NAMES = ['low', 'medium', 'high', 'max'];
 const QUALITY_SETTINGS: QualitySetting[] = [
   //halving traceSamplesMax makes it be clamped to the max almost all the time. Lowering smooths out the frame duration spikes
-  {lightmapSize: 2048, texelsPerPixel: Math.sqrt(1/64), sampleCount: 8, referenceCellSize: Math.sqrt(32 ), traceSamplesMax: 512, accumulationMax: 1024, halfRes: true},
-  {lightmapSize: 3072, texelsPerPixel: Math.sqrt(1/32), sampleCount: 16, referenceCellSize: Math.sqrt(16), traceSamplesMax: 1024, accumulationMax: 1024, halfRes: true},
-  {lightmapSize: 4096, texelsPerPixel: Math.sqrt(1/16), sampleCount: 24, referenceCellSize: Math.sqrt(8), traceSamplesMax: 2048, accumulationMax: 2048, halfRes: false},
-  {lightmapSize: 6144, texelsPerPixel: Math.sqrt(1/8), sampleCount: 32, referenceCellSize: Math.sqrt(4), traceSamplesMax: 4096, accumulationMax: 2048, halfRes: false},
+  {lightmapSize: 2048, texelsPerPixel: Math.sqrt(1/64), sampleCount: 8, referenceCellSize: Math.sqrt(32 ), traceSamplesMax: 256, accumulationMax: 1024, halfRes: true},
+  {lightmapSize: 3072, texelsPerPixel: Math.sqrt(1/32), sampleCount: 16, referenceCellSize: Math.sqrt(16), traceSamplesMax: 512, accumulationMax: 1024, halfRes: true},
+  {lightmapSize: 4096, texelsPerPixel: Math.sqrt(1/16), sampleCount: 24, referenceCellSize: Math.sqrt(8), traceSamplesMax: 1024, accumulationMax: 2048, halfRes: false},
+  {lightmapSize: 6144, texelsPerPixel: Math.sqrt(1/8), sampleCount: 32, referenceCellSize: Math.sqrt(4), traceSamplesMax: 2048, accumulationMax: 2048, halfRes: false},
 ];
 const QUALITY_DEFAULT = QUALITY_NAMES.indexOf('high');
 
