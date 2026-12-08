@@ -6,16 +6,15 @@ import IrradianceCacheDraw from "./IrradianceCacheDraw";
 export default class IrradianceCache {
   private renderer!: Renderer;
   private irradianceCacheDraw!: IrradianceCacheDraw;
-  public static description: string = "virtual lightmaps. Use WASD and mousse for camera control. Click scene objects to drag";
+  public static description: string = "virtual lightmaps. Use WASD and mouse for camera control. Click primitives to drag";
 
   async start(canvasParent: HTMLElement, preloader: WebGPUPreLoader, uiVisible:boolean = true): Promise<void> {
     LogGL.ENABLED = uiVisible;
     this.renderer = new Renderer();
 
-    const requiredFeatures: GPUFeatureName[] = ['float32-filterable'];
     //updateVirtualLightmap.wgsl has 10 storage buffers (meshBuffer of rayTraceScene.wgsl included), the default is 8. Lowered to what the adapter supports, see checkRequiredLimitsAgainstAdapterLimits
     const requiredLimits = {maxStorageBuffersPerShaderStage: 10};
-    await this.renderer.init(canvasParent, {sampleCount: 1, requiredFeatures, requiredLimits});
+    await this.renderer.init(canvasParent, {sampleCount: 1, requiredLimits});
 
     this.renderer.setClearColor(0, 0, 0, 0);
 
