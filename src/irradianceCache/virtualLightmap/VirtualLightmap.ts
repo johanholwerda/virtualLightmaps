@@ -61,6 +61,7 @@ const LIGHT_JUMP = .1;
 //the steps of the light the history of updateLightJump keeps
 const LIGHT_JUMP_STEP = LIGHT_JUMP / 8;
 const luminance = (c:Vector3) => c.x * .2126 + c.y * .7152 + c.z * .0722;
+const DEG = 180 / Math.PI;
 
 //what the resolve draws: the lit scene, a part of its light or a debug view. The VIEW_ constants of
 //resolveVirtualLightmap.wgsl, picked by the draw mode, see IrradianceCacheDraw
@@ -256,6 +257,12 @@ export default class VirtualLightmap {
   //the first frame of the light that is within LIGHT_JUMP of the light now, 0 when it never changed more. The
   //lightJumpFrame of the shaders, see isStaleBounce in updateVirtualLightmap.wgsl
   private lightJumpFrame = 0;
+  //the sun directions of the last sunResetTime seconds, the newest last, see updateSunReset
+  private sunHistory: {time: number, direction: Vector3}[] = [];
+  private sunReset!: ParamBool;
+  private sunResetTime!: ParamFloat;
+  private sunResetAngle!: ParamFloat;
+  private sunResetAngleSlope!: ParamFloat;
   private tileCountLog!: ParamLog;
   private tileCountReading = false;
   private stochasticLevels!: ParamBool;
@@ -537,6 +544,15 @@ export default class VirtualLightmap {
     //so every texel in view follows the drag and every texel starts over after it. Slower and more noise, but it misses
     //nothing: the influence is an estimate, light that bounces more than once from what the model changed is not in it
     pgUpdate.addParamBool('dragLocal', true, params2);
+    //the whole lightmap starts over when the sun turned more than sunResetAngle degrees within sunResetTime seconds: the
+    //texels would keep too much of the old light, mostly the ones out of view. The angle is sunResetAngle with the sun on
+    //the horizon plus sunResetAngleSlope per degree it is higher, as a low sun changes the light much more per degree:
+    //0 to 5 degrees resets, 50 to 60 doesn't. The day cycle resets around sunset and sunrise only, where its night turns
+    //the sun fast. See updateSunReset
+    this.sunReset = pgUpdate.addParamBool('sunReset', true);
+    this.sunResetTime = pgUpdate.addParamFloat('sunResetTime', 1, .1, 5);
+    this.sunResetAngle = pgUpdate.addParamFloat('sunResetAngle', 2, .5, 20);
+    this.sunResetAngleSlope = pgUpdate.addParamFloat('sunResetAngleSlope', .25, 0, 1);
     pgUpdate.collapsed = true;
 
     const pgResolveParams = { materials: this.resolveMaterials };
@@ -600,6 +616,7 @@ export default class VirtualLightmap {
       [...this.updateShaders, ...this.resolveMaterials].forEach(s => s.setConstant('DIRECTIONAL_LIGHTMAP', this.directional));
       this.createLightmapBuffers();
     }
+    this.updateSunReset();
     if(this.reset){
       this.renderer.clearBuffer(this.tileBuffer);
       this.renderer.clearBuffer(this.tileTimeBuffer);
@@ -616,6 +633,7 @@ export default class VirtualLightmap {
       this.dragStrokes.length = 0;
       this.dragStrokeActive = false;
       this.cameraHistory.length = 0;
+      this.sunHistory.length = 0;
       this.reset = false;
     }
 
@@ -893,6 +911,44 @@ export default class VirtualLightmap {
       deviation = Math.max(deviation, ap.subtract(ab.clone().multiplyScalar(t)).length());
     }
     return deviation;
+  }
+
+  //starts the lightmap over when the sun turned too far within sunResetTime seconds, see sunReset. Against every
+  //direction of that time, not only the oldest: the angle it may turn depends on how high the sun was. A sun under the
+  //horizon lights nothing, so it counts as on the horizon, and a turn with the sun under it both times doesn't count:
+  //the night of the day cycle turns it fast there
+  private updateSunReset() {
+    const history = this.sunHistory;
+    if(!this.sunReset.value){
+      history.length = 0;
+      return;
+    }
+    const time = performance.now() / 1000;
+    while(history.length > 0 && time - history[0].time > this.sunResetTime.value) history.shift();
+    const direction = this.scene.sunDirection;
+    const last = history[history.length - 1];
+    if(last && Vector3.dot(last.direction, direction) > 1 - 1e-9) return;
+    for(const entry of history){
+      if(this.getSunTurn(entry.direction, direction) > 0){
+        this.reset = true;
+        return;
+      }
+    }
+    history.push({time, direction: direction.clone()});
+  }
+
+  //how much more than the allowed angle the sun turned from a to b in degrees, see updateSunReset. -1 when it is under
+  //the horizon in both
+  private getSunTurn(a:Vector3, b:Vector3) {
+    if(a.y <= 0 && b.y <= 0) return -1;
+    const up = (d:Vector3) => {
+      const horizontal = Math.hypot(d.x, d.z) || 1;
+      return d.y >= 0 ? d.clone() : new Vector3(d.x / horizontal, 0, d.z / horizontal);
+    };
+    const upA = up(a), upB = up(b);
+    const angle = Math.acos(Math.min(Math.max(Vector3.dot(upA, upB), -1), 1)) * DEG;
+    const elevation = Math.asin(Math.min(upA.y, upB.y, 1)) * DEG;
+    return angle - (this.sunResetAngle.value + this.sunResetAngleSlope.value * elevation);
   }
 
   /*

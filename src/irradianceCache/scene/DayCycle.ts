@@ -76,7 +76,7 @@ export default class DayCycle {
     //off by default: the noon sun the scene starts with. Turned off the sun stays where the cycle left it
     this.enabled = paramGroup.addParamBool('dayCycle', false, { callback: () => this.lastFrameTime = null });
     //seconds for a whole day and night
-    this.duration = paramGroup.addParamFloat('dayCycleDuration', 60, 10, 300);
+    this.duration = paramGroup.addParamFloat('dayCycleDuration', 240, 120, 300);
     //the sun by hand, while the cycle is off. Under the horizon is the night of the cycle
     const callback = () => {
       if(!this.settingAngles) this.applyManual();
